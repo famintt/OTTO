@@ -16,6 +16,9 @@ pub struct Settings {
     /// 当前生效的订阅/节点集 id(0 = 无)
     #[serde(default)]
     pub active_profile: i64,
+    /// otter 节点链接(otter://… 或 invitation.json 内容);留空表示不用 otter
+    #[serde(default)]
+    pub otter_link: String,
 }
 
 impl Default for Settings {
@@ -33,7 +36,26 @@ impl Default for Settings {
             test_url: "https://www.gstatic.com/generate_204".into(),
             ctl_secret: String::new(),
             active_profile: 0,
+            otter_link: String::new(),
         }
+    }
+}
+
+/// otter 二级内核状态(官方 otter-client.exe 桥接到本地 SOCKS5)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OtterStatus {
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub socks_port: u16,
+    pub uptime_secs: u64,
+    pub link: String,
+    pub exe: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Default for OtterStatus {
+    fn default() -> Self {
+        Self { running: false, pid: None, socks_port: 0, uptime_secs: 0, link: String::new(), exe: None, error: None }
     }
 }
 

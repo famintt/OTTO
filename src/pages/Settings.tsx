@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, defaultSettings, type Settings as S } from "../ipc";
+import { api, defaultSettings, type OtterStatus, type Settings as S } from "../ipc";
 import { Card, Toggle } from "../components/ui";
 
 interface AppInfo { version: string; work_dir: string; core: string | null; core_version: string | null }
@@ -8,9 +8,35 @@ export default function Settings() {
   const [s, setS] = useState<S | null>(null);
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [themed, setThemed] = useState(document.documentElement.dataset.theme === "dark");
+  const [otter, setOtter] = useState<OtterStatus | null>(null);
+  const [link, setLink] = useState("");
+  const [busy, setBusy] = useState(false);
 
-  useEffect(() => { void api.settingsGet().then(setS).catch(() => setS(defaultSettings)); }, []);
+  useEffect(() => { void api.settingsGet().then((v) => { setS(v); setLink(v.otter_link ?? ""); }).catch(() => setS(defaultSettings)); }, []);
   useEffect(() => { void api.appInfo().then(setInfo).catch(() => setInfo(null)); }, []);
+  useEffect(() => {
+    let alive = true;
+    const tick = () => void api.otterStatus().then((v) => { if (alive) setOtter(v); }).catch(() => undefined);
+    tick();
+    const t = window.setInterval(tick, 2000);
+    return () => { alive = false; window.clearInterval(t); };
+  }, []);
+
+  const startOtter = async () => {
+    setBusy(true);
+    try {
+      const st = await api.otterStart(link);
+      setOtter(st);
+      if (s) { const next = { ...s, otter_link: link.trim() }; setS(next); }
+    } catch (e) {
+      setOtter((prev) => ({ ...(prev ?? { running: false, pid: null, socks_port: 0, uptime_secs: 0, link, exe: null, error: null }), running: false, error: String(e) }));
+    } finally { setBusy(false); }
+  };
+
+  const stopOtter = async () => {
+    setBusy(true);
+    try { setOtter(await api.otterStop()); } finally { setBusy(false); }
+  };
 
   const patch = async (p: Partial<S>) => {
     if (!s) return;
@@ -56,6 +82,32 @@ export default function Settings() {
       </Card>
 
       <Card>
+        <div className="card-head"><span className="card-title">Otter 协议</span>
+          <span className="tag">{otter?.running ? "运行中" : "未运行"}</span></div>
+        <div className="list">
+          <div className="row" style={{ alignItems: "flex-start" }}>
+            <div className="grow">
+              <div className="name">otter 节点链接</div>
+              <div className="meta">粘贴 otter:// 链接或 invitation.json 内容。OTTO 不重写 otter 协议,而是托管官方 otter-client.exe 作二级内核,把它的本地 SOCKS5 并入一条「Otter」出站,可与其它协议共用分组与规则。</div>
+              <textarea className="input" value={link} onChange={(e) => setLink(e.target.value)}
+                placeholder="otter://…"
+                style={{ width: "100%", height: 76, marginTop: 8, fontFamily: "inherit", resize: "vertical" }} />
+            </div>
+          </div>
+          <div className="row">
+            <div className="grow">
+              <div className="name">{otter?.running ? `本地 SOCKS 127.0.0.1:${otter.socks_port}` : "二级内核未运行"}</div>
+              <div className="meta" style={{ wordBreak: "break-all" }}>{otter?.exe ?? "未找到 otter-client.exe"}</div>
+            </div>
+            {otter?.running
+              ? <button className="btn" disabled={busy} onClick={() => void stopOtter()}>停止</button>
+              : <button className="btn primary" disabled={busy} onClick={() => void startOtter()}>{busy ? "启动中…" : "启动"}</button>}
+          </div>
+          {otter?.error ? <div className="row"><div className="grow"><div className="meta" style={{ color: "#c0392b", wordBreak: "break-all" }}>{otter.error}</div></div></div> : null}
+        </div>
+      </Card>
+
+      <Card>
         <div className="card-head"><span className="card-title">内核</span></div>
         <div className="list">
           <div className="row"><div className="grow"><div className="name">mihomo 内核</div>
@@ -65,7 +117,7 @@ export default function Settings() {
             <div className="meta" style={{ wordBreak: "break-all" }}>{info?.work_dir || "—"}</div></div></div>
           <div className="row"><div className="grow"><div className="name">OTTO 版本</div>
             <div className="meta">Rust + Tauri 2 · 前端 React 18</div></div>
-            <span className="tag">v{info?.version ?? "1.0.0"}</span></div>
+            <span className="tag">v{info?.version ?? "1.1.0"}</span></div>
         </div>
       </Card>
 

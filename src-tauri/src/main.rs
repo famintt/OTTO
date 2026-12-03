@@ -3,18 +3,58 @@
 mod autostart;
 mod core;
 mod model;
+mod otter;
 mod proxy;
 mod state;
 mod sysproxy;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::model::{Connection, CoreStatus, LogLine, Profile, ProxyNode, Settings, Snapshot};
+use crate::model::{Connection, CoreStatus, LogLine, OtterStatus, Profile, ProxyNode, Settings, Snapshot};
 use crate::state::AppState;
 
 #[tauri::command]
 fn core_status(state: State<AppState>) -> CoreStatus {
     core::status_of(&state)
+}
+
+#[tauri::command]
+fn otter_status(state: State<AppState>) -> OtterStatus {
+    otter::status_of(&state)
+}
+
+#[tauri::command]
+fn otter_exe(state: State<AppState>) -> Option<String> {
+    otter::exe_path(&state).map(|p| p.display().to_string())
+}
+
+/// 启动 otter 二级内核;成功与失败都会把链接存进设置
+#[tauri::command]
+fn otter_start(app: AppHandle, state: State<AppState>, link: Option<String>) -> Result<OtterStatus, String> {
+    let link = match link {
+        Some(l) => l,
+        None => state.settings().otter_link,
+    };
+    {
+        let mut cur = state.settings.lock().unwrap();
+        cur.otter_link = link.trim().to_string();
+    }
+    state.save_settings();
+    let st = otter::start(&app, &state, &link)?;
+    // 内核在跑:重载配置,让 Otter 节点立刻出现在分组里
+    if core::status_of(&state).running {
+        reload_core(&app, &state);
+    }
+    Ok(st)
+}
+
+#[tauri::command]
+fn otter_stop(app: AppHandle, state: State<AppState>) -> OtterStatus {
+    let st = otter::stop(&app, &state);
+    if core::status_of(&state).running {
+        reload_core(&app, &state);
+    }
+    st
 }
 
 #[tauri::command]
@@ -519,6 +559,23 @@ fn main() {
             // 看门狗:内核退出自动重启
             core::spawn_watchdog(app.handle().clone());
 
+            // 上次用过 otter:开机后自动把二级内核拉起来(失败只记日志)
+            let otter_link = app.state::<AppState>().settings().otter_link;
+            if !otter_link.trim().is_empty() {
+                let h = app.handle().clone();
+                std::thread::spawn(move || {
+                    let st = h.state::<AppState>();
+                    if otter::exe_path(&st).is_some() {
+                        match otter::start(&h, &st, &otter_link) {
+                            Ok(s) => st.push_log("info", format!("Otter 已自动启动(SOCKS {})", s.socks_port)),
+                            Err(e) => st.push_log("warning", format!("Otter 自动启动失败: {e}")),
+                        }
+                    } else {
+                        st.push_log("warning", "未找到 otter-client.exe,otter 节点不可用");
+                    }
+                });
+            }
+
             // 开机自启:路径可能已变(移动/版本升级),每次启动重写一次
             if app.state::<AppState>().settings().autostart {
                 let _ = autostart::set(true);
@@ -571,7 +628,11 @@ fn main() {
             lan_ip,
             app_info,
             core_version,
-            core_path_info
+            core_path_info,
+            otter_status,
+            otter_start,
+            otter_stop,
+            otter_exe
         ])
         .build(tauri::generate_context!())
         .expect("error while running OTTO");
@@ -580,6 +641,7 @@ fn main() {
     app.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
             let st = handle.state::<AppState>();
+            let _ = otter::stop(handle, &st);
             let _ = core::stop(&st);
         }
     });

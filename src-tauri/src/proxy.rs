@@ -418,7 +418,10 @@ pub fn dedupe(nodes: &mut [Node]) {
 }
 
 /// 生成完整 config.yaml
-pub fn build_config(settings: &Settings, nodes: &[Node]) -> String {
+///
+/// `otter_socks` 为 Some(port) 时,追加一条指向本地 otter-client 的 socks5 出站,
+/// 让 otter 节点与常规协议共用同一套分组/规则。
+pub fn build_config(settings: &Settings, nodes: &[Node], otter_socks: Option<u16>) -> String {
     let mut root = Mapping::new();
     let put = |m: &mut Mapping, k: &str, v: Value| {
         m.insert(s(k), v);
@@ -480,6 +483,16 @@ pub fn build_config(settings: &Settings, nodes: &[Node]) -> String {
         body.insert(s("name"), s(&n.name));
         names.push(s(&n.name));
         proxies.push(Value::Mapping(body));
+    }
+    if let Some(port) = otter_socks {
+        let mut ot = Mapping::new();
+        ot.insert(s("name"), s("Otter"));
+        ot.insert(s("type"), s("socks5"));
+        ot.insert(s("server"), s("127.0.0.1"));
+        ot.insert(s("port"), Value::Number(port.into()));
+        ot.insert(s("udp"), Value::Bool(true));
+        names.push(s("Otter"));
+        proxies.push(Value::Mapping(ot));
     }
     put(&mut root, "proxies", Value::Sequence(proxies));
 
@@ -605,7 +618,7 @@ mod tests {
         let mut nodes = vec![node(VLESS), node(TUIC), node(SNELL), node(ANYTLS)];
         dedupe(&mut nodes);
         let settings = Settings { ctl_secret: "testsecret".into(), ..Default::default() };
-        let text = build_config(&settings, &nodes);
+        let text = build_config(&settings, &nodes, None);
 
         let val: serde_yaml::Value = serde_yaml::from_str(&text).expect("生成的 YAML 必须可解析");
         let proxies = val["proxies"].as_sequence().expect("proxies 应为数组");

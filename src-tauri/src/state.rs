@@ -49,6 +49,22 @@ impl Default for Runtime {
     }
 }
 
+/// otter 二级内核(官方 otter-client.exe 子进程)
+pub struct OtterRuntime {
+    pub child: Option<std::process::Child>,
+    pub pid: Option<u32>,
+    pub socks_port: u16,
+    pub error: Option<String>,
+    pub started: Option<Instant>,
+    pub link: String,
+}
+
+impl Default for OtterRuntime {
+    fn default() -> Self {
+        Self { child: None, pid: None, socks_port: 0, error: None, started: None, link: String::new() }
+    }
+}
+
 pub struct AppState {
     pub dir: PathBuf,
     pub work: PathBuf,
@@ -56,6 +72,7 @@ pub struct AppState {
     pub logs: Mutex<VecDeque<LogLine>>,
     pub runtime: Mutex<Runtime>,
     pub profiles: Mutex<Vec<Profile>>,
+    pub otter: Mutex<OtterRuntime>,
 }
 
 pub fn app_dir() -> PathBuf {
@@ -85,6 +102,7 @@ impl AppState {
             logs: Mutex::new(VecDeque::with_capacity(2048)),
             runtime: Mutex::new(Runtime::default()),
             profiles: Mutex::new(profiles),
+            otter: Mutex::new(OtterRuntime::default()),
         };
         if state.settings.lock().unwrap().ctl_secret.is_empty() {
             let secret: String = (0..16)

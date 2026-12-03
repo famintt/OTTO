@@ -4,6 +4,8 @@ src-tauri/target/
 src-tauri/gen/
 core/mihomo.exe
 core/mihomo.zip
+core/otter-client.exe
+core/otter-proxy.zip
 core_raw/
 .logs/
 release-body.md

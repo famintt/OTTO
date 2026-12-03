@@ -42,11 +42,44 @@ jobs:
           Copy-Item $exe.FullName core/mihomo.exe
           ./core/mihomo.exe -v
 
+      - name: 准备 otter 二级内核
+        shell: pwsh
+        run: |
+          $ver = "v0.2.6"
+          $name = "otter-proxy-windows-x86_64.zip"
+          $url = "https://github.com/virgo699/otter-proxy/releases/download/$ver/$name"
+          Invoke-WebRequest -Uri $url -OutFile otter.zip -UseBasicParsing
+          Expand-Archive -Path otter.zip -DestinationPath otter_raw -Force
+          $exe = Get-ChildItem otter_raw -Recurse -Filter otter-client.exe | Select-Object -First 1
+          Copy-Item $exe.FullName core/otter-client.exe
+          Get-Item core/otter-client.exe | Select-Object Name, Length
+
+      - name: 去掉国内 cargo 镜像(CI 直连 crates.io)
+        shell: pwsh
+        run: |
+          if (Test-Path src-tauri/.cargo/config.toml) { Remove-Item src-tauri/.cargo/config.toml -Force }
+          "CARGO_NET_RETRY=5" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          cargo search serde --limit 1 | Out-Null
+
       - name: 安装依赖
         run: pnpm install --frozen-lockfile
 
+      - name: 前端构建
+        run: pnpm build
+
       - name: 构建安装包
-        run: pnpm tauri build
+        shell: pwsh
+        run: |
+          pnpm tauri build 2>&1 | Tee-Object -FilePath build.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $tail = (Get-Content build.log -Tail 150) -join [Environment]::NewLine
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### 构建失败(exit $code)"
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '```'
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $tail
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '```'
+            exit $code
+          }
 
       - name: 收集产物
         id: art

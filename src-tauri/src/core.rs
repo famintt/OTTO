@@ -106,7 +106,9 @@ pub fn start_inner(app: &AppHandle, state: &AppState, reset_restarts: bool) -> R
     }
     let nodes = state.active_nodes();
     let cfg = state.work.join("config.yaml");
-    std::fs::write(&cfg, crate::proxy::build_config(&eff, &nodes)).map_err(|e| format!("写入配置失败: {e}"))?;
+    let otter_socks = crate::otter::socks_of(state);
+    std::fs::write(&cfg, crate::proxy::build_config(&eff, &nodes, otter_socks))
+        .map_err(|e| format!("写入配置失败: {e}"))?;
     if let Err(e) = validate_config(&exe, &state.work, &cfg) {
         state.push_log("error", e.clone());
         let mut rt = state.runtime.lock().unwrap();
