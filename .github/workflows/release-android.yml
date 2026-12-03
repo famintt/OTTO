@@ -141,6 +141,22 @@ jobs:
           echo "sha=$(sha256sum "$OUT" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
           echo "size=$(( $(stat -c%s "$OUT") / 1048576 ))" >> "$GITHUB_OUTPUT"
 
+      # 失败时把构建日志推到 ci-logs 分支:工作流日志要登录才能看,推到分支就能直接 git 拉下来读
+      - name: 失败时把日志推到 ci-logs 分支
+        if: failure()
+        run: |
+          set -e
+          git config user.name "otto-ci"
+          git config user.email "otto-ci@users.noreply.github.com"
+          git checkout -B ci-logs
+          mkdir -p ci-logs
+          for f in cores.log apk.log sdk.log; do
+            [ -f "$f" ] && cp "$f" "ci-logs/$f" || true
+          done
+          git add -f ci-logs || true
+          git commit -m "ci log ${{ github.run_id }}" || true
+          git push -f origin ci-logs
+
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
