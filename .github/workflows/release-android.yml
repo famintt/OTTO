@@ -4,7 +4,6 @@ on:
   workflow_dispatch:
   push:
     tags: ["OTTO_v*", "v*"]
-    branches: ["android-ci"]
 
 permissions:
   contents: write
