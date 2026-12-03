@@ -30,7 +30,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android,x86_64-linux-android
 
       - uses: swatinem/rust-cache@v2
         with:
@@ -68,13 +68,28 @@ jobs:
           } >> "$GITHUB_ENV"
 
       # 内核(mihomo)与 otter JNI 库都从源码交叉编译到 core/android/
+      - name: 缓存 Go 模块
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-mihomo-${{ hashFiles('scripts/build_android_cores.sh') }}
+
       - name: 构建 Android 原生件
         run: |
           set -o pipefail
+          export GOPROXY="https://proxy.golang.org,direct"
+          export GOFLAGS="-mod=mod"
+          # 先试一次,失败重试一次(网络抖动/模块下载偶发 502 很常见)
           if ! bash scripts/build_android_cores.sh > cores.log 2>&1; then
-            tail -60 cores.log
-            tail -15 cores.log | sed 's/%/%25/g' | sed 's/^/::error::/'
-            exit 1
+            echo "第一次失败,重试…"
+            tail -30 cores.log
+            if ! bash scripts/build_android_cores.sh >> cores.log 2>&1; then
+              tail -60 cores.log
+              tail -15 cores.log | sed 's/%/%25/g' | sed 's/^/::error::/'
+              exit 1
+            fi
           fi
           tail -12 cores.log
 
@@ -96,9 +111,13 @@ jobs:
         run: |
           set -o pipefail
           if ! npx tauri android build --apk --target aarch64 > apk.log 2>&1; then
-            tail -60 apk.log
-            tail -15 apk.log | sed 's/%/%25/g' | sed 's/^/::error::/'
-            exit 1
+            echo "第一次失败,重试…"
+            tail -30 apk.log
+            if ! npx tauri android build --apk --target aarch64 >> apk.log 2>&1; then
+              tail -60 apk.log
+              tail -15 apk.log | sed 's/%/%25/g' | sed 's/^/::error::/'
+              exit 1
+            fi
           fi
           tail -12 apk.log
 
