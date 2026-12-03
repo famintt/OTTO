@@ -49,38 +49,28 @@ jobs:
         run: pnpm tauri build
 
       - name: 收集产物
+        id: art
         shell: pwsh
         run: |
           $setup = Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
           $sha = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLower()
-          $size = "{0:N1}" -f ($setup.Length / 1MB)
-          "SETUP=$($setup.Name)" | Out-File -FilePath env.txt -Encoding utf8
-          "SHA256=$sha" | Out-File -FilePath env.txt -Append -Encoding utf8
-          "ZSIZE=$size" | Out-File -FilePath env.txt -Append -Encoding utf8
+          $size = [math]::Round($setup.Length / 1MB, 2)
+          $lines = "setup=$($setup.Name)", "sha=$sha", "size=$size"
+          [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, ($lines -join "`n") + "`n")
+          Write-Output ($lines -join " | ")
 
       - name: 生成 release 说明
         shell: pwsh
+        env:
+          SETUP: ${{ steps.art.outputs.setup }}
+          SHA: ${{ steps.art.outputs.sha }}
+          SIZE: ${{ steps.art.outputs.size }}
+          TAG: ${{ github.ref_name }}
         run: |
-          Get-Content env.txt
-          $vars = @{}
-          Get-Content env.txt | ForEach-Object { $k, $v = $_ -split "=", 2; $vars[$k] = $v }
-          $body = @"
-          ## OTTO ${{ github.ref_name }}
-
-          基于 mihomo 内核的 Windows 桌面代理客户端(Rust + Tauri 2 + React 18)。
-          支持的协议:`vless` / `tuic` / `snell` / `anytls`,内核 mihomo v1.19.34 已内置于安装包。
-
-          - 安装包:`$($vars.SETUP)`($($vars.ZSIZE) MiB)
-          - SHA256:`$($vars.SHA256)`
-
-          ### 安装
-          1. 下载 `$($vars.SETUP)` 并运行(需要 WebView2,Win11 自带)
-          2. 打开「订阅」页,粘贴订阅链接或节点链接导入
-          3. 点右上角「启动内核」;需要接管全部流量时在「设置」里打开 TUN(建议以管理员身份运行)
-
-          系统要求:Windows 10/11 x64。
-          "@
-          Set-Content -Path release-body.md -Value $body -Encoding utf8
+          $body = [System.IO.File]::ReadAllText(".github/release-body.md")
+          $body = $body.Replace("{{TAG}}", $env:TAG).Replace("{{SETUP}}", $env:SETUP).Replace("{{SIZE}}", $env:SIZE).Replace("{{SHA}}", $env:SHA)
+          [System.IO.File]::WriteAllText((Join-Path $PWD "release-body.md"), $body, (New-Object System.Text.UTF8Encoding($false)))
+          Get-Content release-body.md
 
       - name: 发布
         uses: softprops/action-gh-release@v2
