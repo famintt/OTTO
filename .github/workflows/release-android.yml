@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
   push:
     tags: ["OTTO_v*", "v*"]
+    branches: ["android-ci"]
 
 permissions:
   contents: write
@@ -42,18 +43,41 @@ jobs:
           go-version: "1.27"
           cache: false
 
-      - uses: android-actions/setup-android@v3
-
+      # ubuntu-latest 自带 Android SDK,不再用 android-actions/setup-android(实测该 action 直接失败)
       - name: 安装 Android SDK 组件
         run: |
-          set -e
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platforms;android-37.0" "build-tools;37.0.0" "ndk;29.0.14206865" > /dev/null
-          echo "NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "SDK dir: $SDK"
+          ls "$SDK" || true
+          SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SM" ]; then
+            echo "::error::找不到 sdkmanager:$SM"
+            ls "$SDK/cmdline-tools" || true
+            exit 1
+          fi
+          yes | "$SM" --licenses > /dev/null 2>&1 || true
+          if ! "$SM" "platforms;android-37.0" "build-tools;37.0.0" "ndk;29.0.14206865" > sdk.log 2>&1; then
+            tail -30 sdk.log
+            tail -10 sdk.log | sed 's/%/%25/g' | sed 's/^/::error::/'
+            exit 1
+          fi
+          {
+            echo "ANDROID_HOME=$SDK"
+            echo "ANDROID_SDK_ROOT=$SDK"
+            echo "NDK_HOME=$SDK/ndk/29.0.14206865"
+          } >> "$GITHUB_ENV"
 
       # 内核(mihomo)与 otter JNI 库都从源码交叉编译到 core/android/
       - name: 构建 Android 原生件
-        run: bash scripts/build_android_cores.sh
+        run: |
+          set -o pipefail
+          if ! bash scripts/build_android_cores.sh > cores.log 2>&1; then
+            tail -60 cores.log
+            tail -15 cores.log | sed 's/%/%25/g' | sed 's/^/::error::/'
+            exit 1
+          fi
+          tail -12 cores.log
 
       # 境外 runner 走不了 rsproxy 镜像
       - name: 去掉国内 cargo 镜像
@@ -70,7 +94,14 @@ jobs:
           python3 scripts/patch_android.py
 
       - name: 构建 APK(release, arm64)
-        run: npx tauri android build --apk --target aarch64 2>&1 | tail -40
+        run: |
+          set -o pipefail
+          if ! npx tauri android build --apk --target aarch64 > apk.log 2>&1; then
+            tail -60 apk.log
+            tail -15 apk.log | sed 's/%/%25/g' | sed 's/^/::error::/'
+            exit 1
+          fi
+          tail -12 apk.log
 
       - name: 签名并改名
         id: art
@@ -93,6 +124,7 @@ jobs:
           echo "size=$(( $(stat -c%s "$OUT") / 1048576 ))" >> "$GITHUB_OUTPUT"
 
       - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
         with:
           name: ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}
