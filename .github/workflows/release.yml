@@ -108,7 +108,7 @@ jobs:
       - name: 发布
         uses: softprops/action-gh-release@v2
         with:
-          name: OTTO ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
           body_path: release-body.md
           files: src-tauri/target/release/bundle/nsis/*.exe
           make_latest: true
