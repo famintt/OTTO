@@ -92,7 +92,8 @@ jobs:
         run: |
           set -euo pipefail
           DMG=$(ls src-tauri/target/${{ matrix.triple }}/release/bundle/dmg/*.dmg | head -1)
-          NEW="$(dirname "$DMG")/OTTO_${{ github.ref_name }}_${{ matrix.label }}.dmg"
+          TAG="${{ github.ref_name }}"
+          NEW="$(dirname "$DMG")/OTTO_${TAG#OTTO_}_${{ matrix.label }}.dmg"
           cp "$DMG" "$NEW"
           echo "dmg=$NEW" >> "$GITHUB_OUTPUT"
           echo "name=$(basename "$NEW")" >> "$GITHUB_OUTPUT"
