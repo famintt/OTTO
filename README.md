@@ -51,6 +51,10 @@
 | --- | --- |
 | ![设置](docs/settings.png) | ![深色](docs/home-dark.png) |
 
+Android(在同一份前端上,≤720px 自动切底部标签栏;当前为 M6 骨架,内核以库方式嵌入中):
+
+![Android](docs/android-emulator.png)
+
 ## 目录结构
 
 ```

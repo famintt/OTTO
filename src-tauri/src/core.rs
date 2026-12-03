@@ -11,6 +11,24 @@ fn core_name() -> &'static str {
     if cfg!(windows) { "mihomo.exe" } else { "mihomo" }
 }
 
+/// Android:应用的原生库目录(`/data/app/.../lib/<abi>`)。
+///
+/// Android 10+ 禁止执行应用私有目录里的文件,原生库目录是少数仍可 exec 的位置(Termux 同款做法),
+/// 所以内核被打进 APK 的 jniLibs 里,落地后才可执行。
+#[cfg(target_os = "android")]
+fn android_lib_dir() -> Option<std::path::PathBuf> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    for line in maps.lines() {
+        if let Some(idx) = line.find('/') {
+            let path = &line[idx..];
+            if path.ends_with("/libotto_lib.so") {
+                return std::path::Path::new(path).parent().map(|p| p.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
 pub fn core_path(state: &AppState) -> Option<std::path::PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -21,6 +39,11 @@ pub fn core_path(state: &AppState) -> Option<std::path::PathBuf> {
             // macOS .app:可执行在 Contents/MacOS,而 bundle.resources 落在 Contents/Resources
             candidates.push(dir.join("..").join("Resources").join(core_name()));
         }
+    }
+    #[cfg(target_os = "android")]
+    if let Some(dir) = android_lib_dir() {
+        // 打包成 libmihomo.so 放进 jniLibs,系统只会把这个目录里的文件解到可执行位置
+        candidates.insert(0, dir.join("libmihomo.so"));
     }
     candidates.push(state.work.join(core_name()));
     candidates.into_iter().find(|p| p.is_file())

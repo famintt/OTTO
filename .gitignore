@@ -5,6 +5,7 @@ src-tauri/gen/
 core/mihomo.exe
 core/mihomo.zip
 core/otter-client.exe
+core/android/
 core/otter-proxy.zip
 core_raw/
 .logs/

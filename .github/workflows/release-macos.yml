@@ -62,8 +62,23 @@ jobs:
       - name: 安装依赖
         run: pnpm install --frozen-lockfile
 
-      - name: 构建 dmg
-        run: pnpm tauri build --target ${{ matrix.triple }}
+      - name: 构建 app 与 dmg
+        run: |
+          set -o pipefail
+          # 只让 tauri 产出 .app:它的 dmg 步骤会通过 AppleScript 指挥 Finder,在无图形会话的
+          # runner 上经常报 "Finder got an error: ... (-1743)",所以 dmg 自己用 hdiutil 打。
+          pnpm tauri build --target ${{ matrix.triple }} --bundles app 2>&1 | tail -80
+          APP_DIR="src-tauri/target/${{ matrix.triple }}/release/bundle/macos"
+          APP="$(ls -d "$APP_DIR"/*.app | head -1)"
+          echo "app: $APP"
+          test -d "$APP"
+          # 未签名 .app 在 Apple Silicon 上会被 Gatekeeper 直接拒绝,做一次 ad-hoc 签名
+          codesign --force --deep --sign - "$APP"
+          DMG_DIR="src-tauri/target/${{ matrix.triple }}/release/bundle/dmg"
+          mkdir -p "$DMG_DIR"
+          hdiutil create -volname OTTO -srcfolder "$APP" -ov -format UDZO \
+            "$DMG_DIR/OTTO_${{ matrix.label }}.dmg" -quiet
+          ls -la "$DMG_DIR"
 
       - name: 收集产物
         id: art
