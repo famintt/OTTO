@@ -2,7 +2,7 @@
 
 基于 **mihomo** 内核的多平台代理客户端(Rust + Tauri 2 + React 18)。支持的协议：`vless` / `tuic` / `snell` / `anytls`，以及 `otter`（经官方 otter-client 二级内核桥接，订阅里夹带的 `otter://` 会被自动识别）。
 
-**1.3.0 重点：走向多平台。**
+**1.4.0 重点：Android 端真正可用（内核 + VPN 接管 + otter 全部跑通）。**
 
 ### Windows（本页资产）
 
@@ -22,9 +22,16 @@
 - 要求 macOS 11+；设置里打开「系统代理」会弹一次管理员密码框（走 `networksetup`），原值会备份并可还原
 - TUN 虚拟网卡需要 root：用管理员 shell 启动或在终端 `sudo /Applications/OTTO.app/Contents/MacOS/OTTO`
 
-### Android（预览，未随本页发布）
+### Android（arm64，同一 Release 的 APK）
 
-M6.0 骨架已合并：Tauri 2 Android 工程可构建、界面按手机重排为底部标签栏。**内核尚未以库方式嵌入**（Android 10+ 禁止执行应用私有目录下的可执行文件），mihomo 的嵌入版与 otter 的 JNI 库接入正在进行，完成后会单独发 APK。
+| 资产 | 适用机型 |
+| --- | --- |
+| `OTTO_{{TAG}}_arm64.apk` | arm64 真机（Android 8.0 / minSdk 26 以上） |
+
+- mihomo 以 `libmihomo.so` 打进 APK（Android 10+ 只允许从原生库目录执行二进制，Termux 同款做法），**内核不在应用私有目录、也不需要 root**
+- 首次点「启动内核」会弹系统 VPN 授权；允许后由 `VpnService` 建隧道并把 fd 交给内核 → 全部 App 流量走代理
+- otter 节点在手机上用官方 **JNI 库**（`libotter_android.so`）在进程内启动，不再需要 `otter-client` 子进程
+- APK 用 CI 生成的临时密钥签名（未上架应用商店，安装时需允许未知来源）
 
 ### 安装（Windows）
 
@@ -32,6 +39,14 @@ M6.0 骨架已合并：Tauri 2 Android 工程可构建、界面按手机重排�
 2. 打开「订阅」页，粘贴订阅链接或节点链接导入
 3. 点右上角「启动内核」；需要接管全部流量时在「设置」里打开 TUN（建议以管理员身份运行）
 4. otter 节点：订阅里带 `otter://` 链接就会自动出现在「代理」页（名字 `Otter` / `Otter 2` …），无需任何手工设置
+
+### 1.4.0 变更
+
+- **Android 内核落地**：mihomo 交叉编译（`-tags "with_gvisor cmfa"`，跳过需要 root 的 packages.xml 读取）后以 `libmihomo.so` 放进 APK 的 jniLibs，由 Rust 直接 exec 并照旧用 external-controller 管理
+- **VpnService 接管全部流量**：`OttoVpnService` 建立 `tun0`（198.18.0.1/30、MTU 9000）后把 fd 传给内核的 `tun.file-descriptor`；应用自身 uid 走 `addDisallowedApplication` 避免回环
+- **otter 走官方 JNI 库**：新增 `otter_android.rs` 与 `OttoOtter.kt`，进程内启 SOCKS5 并作为 `socks5` 出站注入内核配置
+- **修复**：tun fd 泄漏（`detachFd` → 保留 `ParcelFileDescriptor`）、fd 的 `FD_CLOEXEC`、otter 首次启动的 socks 探活
+- 新增 `scripts/build_android_cores.sh`（从源码构建 Android 内核与 otter JNI 库）与 `scripts/patch_android.py`（每次 `tauri android init` 后打补丁：jniLibs / gradle / Manifest / Kotlin / R8 keep 规则）
 
 ### 1.3.0 变更
 

@@ -43,8 +43,13 @@ object OttoVpn {
         } catch (t: Throwable) {
             return -4
         }
-        return if (latch.await(12, TimeUnit.SECONDS)) fd else -1
+        if (!latch.await(12, TimeUnit.SECONDS)) return -1
+        return if (fd > 0) fd else -5
     }
+
+    /** 运行中的 VpnService 实例(没有开 VPN 时为 null),otter JNI 用它 protect(fd) */
+    @JvmStatic
+    fun service(): VpnService? = OttoVpnService.current
 
     @JvmStatic
     fun stop(ctx: Context) {
@@ -58,8 +63,17 @@ object OttoVpn {
     }
 
     internal fun onEstablished(p: ParcelFileDescriptor) {
+        // 注意:这里**不能** detachFd()。detach 之后 fd 的所有权脱离 ParcelFileDescriptor,
+        // 进程里再没人负责关闭它,tun0 会一直挂在系统里(切配置/停内核都不消失,
+        // 后续 otter 建连就会被这条残留隧道吞掉)。
+        // 保留 pfd 当"所有者",只把裸 fd 号交给 mihomo 子进程(继承),关闭时由 pfd 负责。
         pfd = p
-        fd = p.detachFd()
+        fd = p.fd
+        latch.countDown()
+    }
+
+    /** establish() 失败时唤醒等待者,避免死等 12 秒 */
+    internal fun onFailed() {
         latch.countDown()
     }
 

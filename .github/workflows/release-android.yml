@@ -1,0 +1,113 @@
+name: Release (Android APK)
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["OTTO_v*", "v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          key: android-aarch64
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache: false
+
+      - uses: android-actions/setup-android@v3
+
+      - name: 安装 Android SDK 组件
+        run: |
+          set -e
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-37.0" "build-tools;37.0.0" "ndk;29.0.14206865" > /dev/null
+          echo "NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+
+      # 内核(mihomo)与 otter JNI 库都从源码交叉编译到 core/android/
+      - name: 构建 Android 原生件
+        run: bash scripts/build_android_cores.sh
+
+      # 境外 runner 走不了 rsproxy 镜像
+      - name: 去掉国内 cargo 镜像
+        run: |
+          rm -f src-tauri/.cargo/config.toml
+          echo "CARGO_NET_RETRY=5" >> "$GITHUB_ENV"
+
+      - name: 安装前端依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 生成 Android 工程并打补丁
+        run: |
+          npx tauri android init
+          python3 scripts/patch_android.py
+
+      - name: 构建 APK(release, arm64)
+        run: npx tauri android build --apk --target aarch64 2>&1 | tail -40
+
+      - name: 签名并改名
+        id: art
+        run: |
+          set -euo pipefail
+          RAW=$(ls src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk | head -1)
+          echo "raw: $RAW"
+          TAG="${GITHUB_REF_NAME#OTTO_}"
+          OUT="OTTO_${TAG}_arm64.apk"
+          keytool -genkeypair -v -keystore otto.jks -alias otto -keyalg RSA -keysize 2048 \
+            -validity 10000 -storepass ottopass -keypass ottopass \
+            -dname "CN=OTTO, OU=famintt, O=OTTO, C=CN" > /dev/null
+          APKSIGNER="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          "$APKSIGNER" sign --ks otto.jks --ks-pass pass:ottopass --key-pass pass:ottopass \
+            --out "$OUT" "$RAW"
+          "$APKSIGNER" verify --print-certs "$OUT" | head -3
+          echo "apk=$OUT" >> "$GITHUB_OUTPUT"
+          echo "name=$OUT" >> "$GITHUB_OUTPUT"
+          echo "sha=$(sha256sum "$OUT" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "size=$(( $(stat -c%s "$OUT") / 1048576 ))" >> "$GITHUB_OUTPUT"
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          make_latest: false
+          append_body: true
+          fail_on_unmatched_files: true
+          files: ${{ steps.art.outputs.apk }}
+          body: |
+            ### Android(arm64,未上架应用商店)
+
+            `${{ steps.art.outputs.name }}`(${{ steps.art.outputs.size }} MiB,SHA256 `${{ steps.art.outputs.sha }}`)
+
+            1. 手机上允许「安装未知来源应用」,装完打开;
+            2. 「订阅」页粘贴订阅链接导入(夹带的 `otter://` 会被自动识别);
+            3. 回首页点「启动内核」→ 首次会弹系统「VPN 连接请求」,允许后全部流量走隧道;
+            4. 不想全局接管时,把「虚拟网卡」关掉即可只用本地端口(高手手动指定代理)。
+
+            要求 Android 8.0(minSdk 26)以上、arm64 设备。

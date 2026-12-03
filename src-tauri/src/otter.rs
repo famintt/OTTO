@@ -82,7 +82,11 @@ fn node_name(i: usize) -> String {
 
 /// 清掉已经退出的实例
 fn reap(o: &mut OtterRuntime) {
-    o.instances.retain_mut(|it| matches!(it.child.try_wait(), Ok(None)));
+    o.instances.retain_mut(|it| match it.child.as_mut() {
+        Some(child) => matches!(child.try_wait(), Ok(None)),
+        // JNI 实例没有子进程,端口还在监听就算活着
+        None => socks_alive(it.port),
+    });
 }
 
 /// 运行中的 otter 本地 SOCKS 出站(名称, 端口),供 mihomo 配置注入
@@ -138,7 +142,30 @@ fn spawn_pipe(app: AppHandle, pipe: impl std::io::Read + Send + 'static) {
     });
 }
 
+/// Android:走官方 `otter_android` JNI 库,进程内起本地 SOCKS(没有可执行文件)
+#[cfg(target_os = "android")]
+fn start_one(
+    _app: &AppHandle,
+    _exe: &Path,
+    _dir: &Path,
+    link: &str,
+    name: &str,
+    _idx: usize,
+) -> Result<OtterInstance, String> {
+    let socks = crate::core::pick_port(BASE_SOCKS_PORT, 400);
+    let port = crate::otter_android::start(link, socks)?;
+    Ok(OtterInstance {
+        name: name.to_string(),
+        link: link.to_string(),
+        port,
+        pid: 0,
+        child: None,
+        started: Instant::now(),
+    })
+}
+
 /// 一个链接 = import(写 client-N.toml,指定本地 SOCKS 端口) + run
+#[cfg(not(target_os = "android"))]
 fn start_one(
     app: &AppHandle,
     exe: &Path,
@@ -213,19 +240,26 @@ fn start_one(
         link: link.to_string(),
         port: socks,
         pid,
-        child,
+        child: Some(child),
         started: Instant::now(),
     })
 }
 
 fn stop_inner(state: &AppState) {
-    let mut o = state.otter.lock().unwrap();
-    let instances = std::mem::take(&mut o.instances);
-    for mut it in instances {
-        let _ = it.child.kill();
-        let _ = it.child.wait();
+    {
+        let mut o = state.otter.lock().unwrap();
+        let instances = std::mem::take(&mut o.instances);
+        for mut it in instances {
+            if let Some(mut child) = it.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        o.links.clear();
     }
-    o.links.clear();
+    // JNI 实例在本进程内,单独收尾(不持锁,避免阻塞其它命令)
+    #[cfg(target_os = "android")]
+    crate::otter_android::stop();
 }
 
 /// 启动(或重启)所有 otter 节点;部分失败时返回成功的那部分
@@ -249,6 +283,8 @@ pub fn start_all(app: &AppHandle, state: &AppState, links: &[String]) -> Result<
         return Ok(st);
     }
 
+    // 桌面端需要一个 otter-client 可执行文件;Android 走 JNI 库,不需要
+    #[cfg(not(target_os = "android"))]
     let exe = exe_path(state).ok_or_else(|| {
         format!(
             "未找到 {}。OTTO 不重写 otter 协议,需要官方 otter 客户端作为二级内核:\n\
@@ -257,6 +293,8 @@ pub fn start_all(app: &AppHandle, state: &AppState, links: &[String]) -> Result<
             state.dir.join("otter").display()
         )
     })?;
+    #[cfg(target_os = "android")]
+    let exe = std::path::PathBuf::new();
     let dir = state.dir.join("otter");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
 
@@ -265,9 +303,14 @@ pub fn start_all(app: &AppHandle, state: &AppState, links: &[String]) -> Result<
         let name = node_name(i);
         match start_one(app, &exe, &dir, link, &name, i) {
             Ok(inst) => {
+                let how = if inst.pid > 0 {
+                    format!("pid={}", inst.pid)
+                } else {
+                    "JNI".to_string()
+                };
                 state.push_log(
                     "info",
-                    format!("{name} 已启动 pid={} 本地 SOCKS 127.0.0.1:{}", inst.pid, inst.port),
+                    format!("{name} 已启动({how})本地 SOCKS 127.0.0.1:{}", inst.port),
                 );
                 state.otter.lock().unwrap().instances.push(inst);
             }

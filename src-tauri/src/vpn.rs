@@ -32,9 +32,16 @@ pub fn request_fd() -> Result<i32, String> {
     let fd = out.i().map_err(|e| format!("返回值不是 int: {e}"))?;
 
     match fd {
-        f if f > 0 => Ok(f),
+        f if f > 0 => {
+            // ParcelFileDescriptor 新建的 fd 带 CLOEXEC,清掉子进程才能继承同一个 fd 号
+            unsafe {
+                libc::fcntl(f, libc::F_SETFD, 0);
+            }
+            Ok(f)
+        }
         -2 => Err("需要 VPN 授权:请在系统弹窗里点「确定」,然后再次开启虚拟网卡".into()),
         -1 => Err("建立 VPN 接口超时".into()),
+        -5 => Err("建立 VPN 接口失败(上一个隧道可能还没释放,稍后重试)".into()),
         -4 => Err("启动 VPN 服务失败".into()),
         other => Err(format!("VPN 启动失败(错误码 {other})")),
     }

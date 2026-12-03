@@ -5,8 +5,10 @@
 1. 把跨编好的 mihomo 内核复制进 app/src/main/jniLibs/<abi>/libmihomo.so
    （Android 10+ 只允许从原生库目录执行二进制,所以内核必须以 .so 名字打包进去）
 2. 给 build.gradle.kts 打开 useLegacyPackaging,让这些 .so 被真正解压到磁盘
-3. 装入 Kotlin 侧 VPN 门面(OttoVpn.kt / OttoVpnService.kt)
-4. 给 AndroidManifest.xml 加 VPN 服务声明与前台服务权限
+3. 把 otter 官方 JNI 库(libotter_android.so)复制进 jniLibs/<abi>/,并把它的 Kotlin 门面
+   (io.otterproxy.android.OtterProxy)与我们的 OttoOtter.kt 一起装进工程
+4. 装入 Kotlin 侧 VPN 门面(OttoVpn.kt / OttoVpnService.kt)
+5. 给 AndroidManifest.xml 加 VPN 服务声明与前台服务权限
 
 幂等:重复执行不会重复插入。
 
@@ -76,6 +78,55 @@ def copy_cores(core_dir: Path) -> list[str]:
     return done
 
 
+def copy_otter(core_dir: Path) -> list[str]:
+    """otter 的 JNI 库:core/android/otter/<abi>/libotter_android.so"""
+    done = []
+    for abi in ABIS:
+        src = core_dir / "otter" / abi / "libotter_android.so"
+        if not src.is_file():
+            print(f"  skip otter {abi}: 缺少 {src}")
+            continue
+        dst = JNI / abi / "libotter_android.so"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+        done.append(f"otter {abi} ({src.stat().st_size // 1024} KiB)")
+    return done
+
+
+def install_otter_kotlin() -> list[str]:
+    """官方 OtterProxy.kt 必须留在 io.otterproxy.android 包下,否则 JNI 符号解析失败"""
+    src_dir = KT_SRC / "otter"
+    if not src_dir.is_dir():
+        return []
+    dst_dir = GEN / "src" / "main" / "java" / "io" / "otterproxy" / "android"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    done = []
+    for f in sorted(src_dir.glob("*.kt")):
+        shutil.copyfile(f, dst_dir / f.name)
+        done.append(f"io.otterproxy.android/{f.name}")
+    return done
+
+
+
+PROGUARD_MARK = "# OTTO: JNI 入口,不能被 R8 删掉"
+PROGUARD_RULES = PROGUARD_MARK + """
+-keep class com.famintt.otto.OttoVpn { *; }
+-keep class com.famintt.otto.OttoVpnService { *; }
+-keep class com.famintt.otto.OttoOtter { *; }
+-keep class io.otterproxy.android.** { *; }
+"""
+
+
+def patch_proguard() -> bool:
+    """release 构建会跑 R8:被 Rust 通过类名反射调用的 Kotlin 类必须保留。"""
+    f = GEN / "proguard-rules.pro"
+    text = f.read_text(encoding="utf-8") if f.is_file() else ""
+    if PROGUARD_MARK in text:
+        return False
+    f.write_text(text.rstrip() + "\n" + PROGUARD_RULES, encoding="utf-8")
+    return True
+
+
 def patch_gradle() -> bool:
     if not GRADLE.is_file():
         raise SystemExit(f"没有找到 {GRADLE}，先跑 npx tauri android init")
@@ -126,10 +177,13 @@ def main() -> int:
     print(f"jniLibs -> {JNI}")
     for line in copy_cores(core_dir):
         print("  ", line)
+    for line in copy_otter(core_dir):
+        print("  ", line)
     print("gradle:", "已打补丁" if patch_gradle() else "已是最新")
-    kt = install_kotlin()
+    kt = install_kotlin() + install_otter_kotlin()
     print("kotlin:", ", ".join(kt) if kt else "无源文件")
     print("manifest:", "已打补丁" if patch_manifest() else "已是最新")
+    print("proguard:", "已打补丁" if patch_proguard() else "已是最新")
     return 0
 
 

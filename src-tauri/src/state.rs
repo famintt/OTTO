@@ -49,13 +49,16 @@ impl Default for Runtime {
     }
 }
 
-/// 单个 otter 二级内核实例(一条 otter:// 链接 = 一个进程 = 一个本地 SOCKS 端口)
+/// 单个 otter 二级内核实例(一条 otter:// 链接 = 一个本地 SOCKS 端口)
+///
+/// 桌面端是 `otter-client` 子进程(`child = Some`);Android 走官方 JNI 库,进程内运行(`child = None`)。
 pub struct OtterInstance {
     pub name: String,
     pub link: String,
     pub port: u16,
+    /// 桌面端子进程 pid;Android JNI 实例为 0
     pub pid: u32,
-    pub child: std::process::Child,
+    pub child: Option<std::process::Child>,
     pub started: Instant,
 }
 

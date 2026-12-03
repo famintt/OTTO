@@ -111,7 +111,7 @@ export default function Settings() {
             <div className="meta" style={{ wordBreak: "break-all" }}>{info?.work_dir || "—"}</div></div></div>
           <div className="row"><div className="grow"><div className="name">OTTO 版本</div>
             <div className="meta">Rust + Tauri 2 · 前端 React 18</div></div>
-            <span className="tag">v{info?.version ?? "1.3.0"}</span></div>
+            <span className="tag">v{info?.version ?? "1.4.0"}</span></div>
         </div>
       </Card>
 

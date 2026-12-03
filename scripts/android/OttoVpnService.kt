@@ -17,7 +17,15 @@ import android.os.ParcelFileDescriptor
 class OttoVpnService : VpnService() {
     private var tun: ParcelFileDescriptor? = null
 
+    companion object {
+        /** 运行中的实例;otter JNI 需要它来调 protect(fd) 打洞 */
+        @Volatile
+        var current: OttoVpnService? = null
+            private set
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        current = this
         startForegroundCompat()
         if (tun == null) {
             val builder = Builder()
@@ -27,12 +35,16 @@ class OttoVpnService : VpnService() {
                 .addRoute("0.0.0.0", 0)
                 .addDnsServer("198.18.0.2")
                 .setBlocking(false)
+            // 本应用自己的流量不进隧道:内核(mihomo)和 otter 的对外连接必须直连,
+            // 否则它们连代理服务器的数据包会被自己的 tun 吃掉,形成回环。
+            runCatching { builder.addDisallowedApplication(packageName) }
             val p = try {
                 builder.establish()
             } catch (t: Throwable) {
                 null
             }
             if (p == null) {
+                OttoVpn.onFailed()
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -48,6 +60,7 @@ class OttoVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        if (current === this) current = null
         tun?.let { runCatching { it.close() } }
         tun = null
         OttoVpn.onRevoked()

@@ -4,7 +4,7 @@
 
 ![首页(浅色)](docs/home.png)
 
-> 版本 **1.3.0** · Windows x86_64 / macOS(arm64 + x64)· 安装包内置 mihomo v1.19.34 与官方 otter-client v0.2.6,无需另装内核。Android 端界面已可运行,内核与 otter 的嵌入式移植进行中。
+> 版本 **1.4.0** · Windows x86_64 / macOS(arm64 + x64)/ Android(arm64,v0.2.6 起)· 安装包内置 mihomo v1.19.34;桌面版另带官方 otter-client v0.2.6,Android 版用 otter 的官方 JNI 库,均无需另装内核。
 
 ## 下载安装
 
@@ -51,7 +51,7 @@
 | --- | --- |
 | ![设置](docs/settings.png) | ![深色](docs/home-dark.png) |
 
-Android(在同一份前端上,≤720px 自动切底部标签栏;当前为 M6 骨架,内核以库方式嵌入中):
+Android(MuMu 模拟器 / Android 15 / x86_64 实机截图,≤720px 自动切底部标签栏;状态栏的钥匙图标即 VPN 已接管):
 
 ![Android](docs/android-emulator.png)
 
@@ -92,21 +92,31 @@ pnpm tauri build         # 产出 NSIS 安装包
 
 内核查找顺序:`<exe 目录>/mihomo.exe` → `<exe 目录>/core/mihomo.exe` → `<exe 目录>/resources/mihomo.exe` → `%APPDATA%\OTTO\work\mihomo.exe`。开发期把 `core/mihomo.exe` 复制到 `src-tauri/target/debug/` 即可被识别。
 
-## Android(实验,M6/M7)
+## Android
 
-同一份前端 + 同一份 Rust 逻辑直接跑在手机上:内核 mihomo 以 `libmihomo.so` 的名字打进 APK
-(Android 10+ 只允许从**原生库目录**执行二进制),TUN 由 `VpnService` 建立后把 fd 交给内核,
-所以「虚拟网卡」一开就是全局接管(不依赖手机上的系统代理)。
+同一份前端 + 同一份 Rust 逻辑直接跑在手机上,两处平台差异:
+
+1. **内核**:mihomo 交叉编译后以 `libmihomo.so` 的名字打进 APK 的 `jniLibs`
+   —— Android 10+ 禁止执行应用私有目录里的文件,但**原生库目录仍然可执行**(Termux 同款做法),
+   所以内核不需要改写成 Go 移动库。内核用 `-tags "with_gvisor cmfa"` 编译:
+   默认 android 构建会尝试读 `/data/system/packages.xml` 拿应用列表(需要 root),cmfa 构建跳过该步骤。
+2. **TUN**:由 `VpnService`(`scripts/android/OttoVpnService.kt`)建立,把 `ParcelFileDescriptor` 的 fd
+   传给内核配置的 `tun.file-descriptor`,并把应用自身 uid 加入 `addDisallowedApplication`,
+   避免内核/otter 的对外连接被自己的隧道吃掉。第一次开启会弹系统「VPN 连接请求」。
+3. **otter**:Android 上不再起 `otter-client` 子进程,改用官方 JNI 库
+   `libotter_android.so` + `io.otterproxy.android.OtterProxy`(vendor 在 `scripts/android/otter/`),
+   由 `OttoOtter.kt` 在进程内启动,返回本地 SOCKS 端口交给内核当 socks5 出站。
 
 ```bash
 # 依赖:JDK 17、Android SDK(platforms;android-37.0 / build-tools;37.0.0 / ndk;29.0.14206865)
-npx tauri android init                                  # 生成 src-tauri/gen/android(gitignore)
-python scripts/patch_android.py                         # 内核进 jniLibs + gradle/Manifest 补丁 + Kotlin
-npx tauri android build --apk --debug --target x86_64   # 模拟器;真机改成 aarch64
+npx tauri android init                                   # 生成 src-tauri/gen/android(gitignore)
+python scripts/patch_android.py                          # 内核/otter 进 jniLibs + gradle/Manifest 补丁 + Kotlin
+npx tauri android build --apk --debug --target x86_64    # 模拟器;真机改成 aarch64
 ```
 
-内核交叉编译(Windows 上做,需要 CGO + NDK clang)与实机验证记录见 [docs/实施方案.md](docs/实施方案.md) §17,
-产物放 `core/android/{mihomo-amd64,mihomo-arm64}`(已 gitignore)。
+`core/android/` 需要事先准备好(已 gitignore,由 `scripts/build_android_cores.sh` 从源码构建):
+`mihomo-{amd64,arm64}` 与 `otter/{x86_64,arm64-v8a}/libotter_android.so`。
+实机验证记录见 [docs/实施方案.md](docs/实施方案.md) §17、§18。
 
 ### 调试技巧
 
@@ -130,7 +140,7 @@ npx tauri android build --apk --debug --target x86_64   # 模拟器;真机改成
 - **Otter 节点需要二级内核**:otter 是私有协议,mihomo 不直接支持。OTTO 靠安装包内的 `otter-client.exe` 桥接;若该文件缺失,`otter_start` 会返回「未找到 otter-client.exe」并在日志提示。otter 链接只从当前配置的订阅里读取(不再提供手填入口);每条链接一个进程,本地 SOCKS 端口从 17800 起自动顺延(最多顺延 400 个)。
 - **TUN 需要管理员权限**:非管理员启动内核时 mihomo 无法创建虚拟网卡,日志会给出可读错误。建议以管理员身份运行,或先只开系统代理。
 - 强杀进程(kill -9 / 任务管理器结束进程树失败)可能残留 mihomo 子进程;正常退出与托盘「退出」都会回收。若发现端口被占,先结束遗留的 `mihomo.exe`。
-- **平台范围**:Windows 与 macOS 功能完整;Android 目前是「界面可跑」阶段(M6.0 骨架 + 移动布局已合并),内核与 otter 需要以库方式嵌入,正在做。托盘图标仅桌面平台。
+- **平台范围**:Windows、macOS 功能完整;Android 端内核 + VPN 接管 + otter 出站均已在本机模拟器(MuMu / Android 15 / x86_64)实测通过,尚未在真机验证;托盘图标仅桌面平台。iOS 只有代码骨架(无 Apple 开发者账号,拿不到 Network Extension 权限,无法签名安装)。
 - **macOS 未签名/未公证**(无 Apple 开发者账号):dmg 由 CI 以 ad-hoc 签名构建,首次打开需右键「打开」;TUN 需要 sudo 权限,mihomo 从管理员 shell 启动才能建虚拟网卡。
 
 ## 里程碑
@@ -144,7 +154,7 @@ npx tauri android build --apk --debug --target x86_64   # 模拟器;真机改成
 | M4 | 系统代理、TUN、开机自启、托盘、关闭收托盘 | ✅ |
 | M5 | NSIS 安装包、CI 发布、文档 | ✅ |
 | M6 | 三端骨架:lib.rs 拆分、macOS 配置与 dmg CI、Android 工程与移动布局 | ✅ |
-| M7 | Android 嵌入式内核(core-mobile)+ otter JNI 库接入 | 🚧 |
+| M7 | Android:mihomo 打进 jniLibs + VpnService 传 fd 接管全部流量 + otter JNI 库接入 | ✅ |
 | M8 | iOS 代码就绪(无 Apple 账号,仅编译通过) | ⏳ |
 
 设计与决策细节见 [docs/实施方案.md](docs/实施方案.md)。

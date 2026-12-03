@@ -3,6 +3,8 @@ mod autostart;
 mod core;
 mod model;
 mod otter;
+#[cfg(target_os = "android")]
+mod otter_android;
 mod proxy;
 mod state;
 mod sysproxy;
@@ -37,6 +39,8 @@ fn apply_otter(app: &AppHandle, state: &AppState) {
         }
         return;
     }
+    // 桌面端需要 otter-client 可执行文件;Android 走官方 JNI 库,不需要
+    #[cfg(not(target_os = "android"))]
     if otter::exe_path(state).is_none() {
         state.push_log("warning", "未找到 otter-client.exe,otter 节点不可用");
         return;
