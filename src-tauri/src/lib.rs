@@ -6,6 +6,7 @@ mod otter;
 mod proxy;
 mod state;
 mod sysproxy;
+mod vpn;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 

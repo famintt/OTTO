@@ -44,6 +44,8 @@ export default function Home(props: { status: CoreStatus | null; mode: Mode; onM
   const mem = fmtBytes(snap.mem_bytes);
   const trafficPercent = useMemo(() => (total > 0 ? Math.min(1, snap.down_total / total) : 0), [total, snap.down_total]);
   const running = props.status?.running ?? false;
+  // 手机端没有「系统代理」概念,流量由 VPN 接管
+  const isMobile = typeof navigator !== "undefined" && /Android|iPhone|iPad/i.test(navigator.userAgent);
 
   return (
     <div className="grid-home">
@@ -61,11 +63,11 @@ export default function Home(props: { status: CoreStatus | null; mode: Mode; onM
           <div className="toggle-row">
             <div className="grow">
               <div className="card-title">系统代理</div>
-              <div className="hint">{sysProxy ? "已接管 Windows 代理" : "未接管"}</div>
+              <div className="hint">{isMobile ? "手机端由 VPN 接管" : sysProxy ? "已接管 Windows 代理" : "未接管"}</div>
             </div>
             <Toggle
               on={sysProxy}
-              disabled={!running}
+              disabled={!running || isMobile}
               onChange={async (v) => {
                 setSysProxy(v);
                 try { await api.sysProxy(v); } catch { setSysProxy(!v); }
@@ -77,9 +79,25 @@ export default function Home(props: { status: CoreStatus | null; mode: Mode; onM
           <div className="toggle-row">
             <div className="grow">
               <div className="card-title">虚拟网卡</div>
-              <div className="hint">{tun ? "TUN 已开启(需管理员)" : "TUN 关闭"}</div>
+              <div className="hint">
+                {tun ? (isMobile ? "VPN 已接管全部流量" : "TUN 已开启(需管理员)") : "TUN 关闭"}
+              </div>
             </div>
-            <Toggle on={tun} disabled={!running} onChange={setTun} />
+            <Toggle
+              on={tun}
+              disabled={!running}
+              onChange={async (v) => {
+                setTun(v);
+                try {
+                  const s = await api.settingsGet();
+                  await api.settingsSet({ ...s, tun: v });
+                  // 改了 tun 必须重建配置并重启内核(Android 上还会顺带申请 tun fd)
+                  await api.coreRestart();
+                } catch {
+                  setTun(!v);
+                }
+              }}
+            />
           </div>
         </Card>
       </div>

@@ -444,6 +444,16 @@ pub fn dedupe(nodes: &mut [Node]) {
 /// `otter` 里每项 (名称, 本地端口) 追加一条指向 otter-client 的 socks5 出站,
 /// 让 otter 节点与常规协议共用同一套分组/规则。
 pub fn build_config(settings: &Settings, nodes: &[Node], otter: &[(String, u16)]) -> String {
+    build_config_full(settings, nodes, otter, None)
+}
+
+/// `tun_fd` 有值表示虚拟网卡接口由外部(Android VpnService)建好,内核直接用这个 fd
+pub fn build_config_full(
+    settings: &Settings,
+    nodes: &[Node],
+    otter: &[(String, u16)],
+    tun_fd: Option<i32>,
+) -> String {
     let mut root = Mapping::new();
     let put = |m: &mut Mapping, k: &str, v: Value| {
         m.insert(s(k), v);
@@ -492,9 +502,19 @@ pub fn build_config(settings: &Settings, nodes: &[Node], otter: &[(String, u16)]
         let mut tun = Mapping::new();
         tun.insert(s("enable"), Value::Bool(true));
         tun.insert(s("stack"), s("mixed"));
-        tun.insert(s("auto-route"), Value::Bool(true));
-        tun.insert(s("auto-detect-interface"), Value::Bool(true));
         tun.insert(s("dns-hijack"), Value::Sequence(vec![s("any:53")]));
+        match tun_fd {
+            // 接口已由 VpnService 建好:地址/路由/MTU 都在系统侧,内核只接管 fd
+            Some(fd) => {
+                tun.insert(s("file-descriptor"), Value::from(fd as i64));
+                tun.insert(s("auto-route"), Value::Bool(false));
+                tun.insert(s("auto-detect-interface"), Value::Bool(false));
+            }
+            None => {
+                tun.insert(s("auto-route"), Value::Bool(true));
+                tun.insert(s("auto-detect-interface"), Value::Bool(true));
+            }
+        }
         put(&mut root, "tun", Value::Mapping(tun));
     }
 

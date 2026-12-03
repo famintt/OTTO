@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""在 `tauri android init` 之后修补生成的 Android 工程(gen/android 是被 gitignore 的)。
+"""在 `tauri android init` 之后修补生成的 Android 工程(gen/android 被 gitignore,每次重生成都要跑)。
 
-做三件事:
+做四件事:
 1. 把跨编好的 mihomo 内核复制进 app/src/main/jniLibs/<abi>/libmihomo.so
    （Android 10+ 只允许从原生库目录执行二进制,所以内核必须以 .so 名字打包进去）
 2. 给 build.gradle.kts 打开 useLegacyPackaging,让这些 .so 被真正解压到磁盘
-3. 幂等：重复执行不会重复插入
+3. 装入 Kotlin 侧 VPN 门面(OttoVpn.kt / OttoVpnService.kt)
+4. 给 AndroidManifest.xml 加 VPN 服务声明与前台服务权限
+
+幂等:重复执行不会重复插入。
 
 用法: python scripts/patch_android.py [--core-dir core/android]
 """
@@ -18,6 +21,9 @@ ROOT = Path(__file__).resolve().parent.parent
 GEN = ROOT / "src-tauri" / "gen" / "android" / "app"
 JNI = GEN / "src" / "main" / "jniLibs"
 GRADLE = GEN / "build.gradle.kts"
+KT_SRC = ROOT / "scripts" / "android"
+KT_DST = GEN / "src" / "main" / "java" / "com" / "famintt" / "otto"
+MANIFEST = GEN / "src" / "main" / "AndroidManifest.xml"
 
 ABIS = {
     "x86_64": "mihomo-amd64",
@@ -32,6 +38,26 @@ GRADLE_BLOCK = """
             useLegacyPackaging = true
         }
     }
+"""
+
+PERMS = """    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+"""
+
+SERVICE = """
+        <!-- OTTO:虚拟网卡由 VpnService 建接口,mihomo 子进程通过 tun.file-descriptor 接管 -->
+        <service
+            android:name=".OttoVpnService"
+            android:exported="false"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:foregroundServiceType="specialUse">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="VPN" />
+        </service>
 """
 
 
@@ -56,7 +82,6 @@ def patch_gradle() -> bool:
     text = GRADLE.read_text(encoding="utf-8")
     if GRADLE_MARK in text:
         return False
-    # 插到 android { ... } 的 buildFeatures 块之后
     anchor = "    buildFeatures {\n        buildConfig = true\n    }"
     if anchor not in text:
         raise SystemExit("build.gradle.kts 结构变了，找不到 buildFeatures 锚点")
@@ -65,16 +90,46 @@ def patch_gradle() -> bool:
     return True
 
 
+def install_kotlin() -> list[str]:
+    if not KT_SRC.is_dir():
+        return []
+    KT_DST.mkdir(parents=True, exist_ok=True)
+    done = []
+    for f in sorted(KT_SRC.glob("*.kt")):
+        shutil.copyfile(f, KT_DST / f.name)
+        done.append(f.name)
+    return done
+
+
+def patch_manifest() -> bool:
+    text = MANIFEST.read_text(encoding="utf-8")
+    origin = text
+    if "OttoVpnService" not in text:
+        text = text.replace("    </application>", SERVICE + "    </application>", 1)
+    if "FOREGROUND_SERVICE_SPECIAL_USE" not in text:
+        anchor = '    <uses-permission android:name="android.permission.INTERNET" />\n'
+        if anchor in text:
+            text = text.replace(anchor, anchor + PERMS, 1)
+    if text != origin:
+        MANIFEST.write_text(text, encoding="utf-8")
+        return True
+    return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--core-dir", default="core/android")
     args = ap.parse_args()
+    if not GEN.is_dir():
+        raise SystemExit(f"没有找到 {GEN}，先跑 npx tauri android init")
     core_dir = (ROOT / args.core_dir).resolve()
     print(f"jniLibs -> {JNI}")
     for line in copy_cores(core_dir):
         print("  ", line)
-    changed = patch_gradle()
-    print("gradle:", "已打补丁" if changed else "已是最新")
+    print("gradle:", "已打补丁" if patch_gradle() else "已是最新")
+    kt = install_kotlin()
+    print("kotlin:", ", ".join(kt) if kt else "无源文件")
+    print("manifest:", "已打补丁" if patch_manifest() else "已是最新")
     return 0
 
 

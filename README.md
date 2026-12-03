@@ -92,6 +92,22 @@ pnpm tauri build         # 产出 NSIS 安装包
 
 内核查找顺序:`<exe 目录>/mihomo.exe` → `<exe 目录>/core/mihomo.exe` → `<exe 目录>/resources/mihomo.exe` → `%APPDATA%\OTTO\work\mihomo.exe`。开发期把 `core/mihomo.exe` 复制到 `src-tauri/target/debug/` 即可被识别。
 
+## Android(实验,M6/M7)
+
+同一份前端 + 同一份 Rust 逻辑直接跑在手机上:内核 mihomo 以 `libmihomo.so` 的名字打进 APK
+(Android 10+ 只允许从**原生库目录**执行二进制),TUN 由 `VpnService` 建立后把 fd 交给内核,
+所以「虚拟网卡」一开就是全局接管(不依赖手机上的系统代理)。
+
+```bash
+# 依赖:JDK 17、Android SDK(platforms;android-37.0 / build-tools;37.0.0 / ndk;29.0.14206865)
+npx tauri android init                                  # 生成 src-tauri/gen/android(gitignore)
+python scripts/patch_android.py                         # 内核进 jniLibs + gradle/Manifest 补丁 + Kotlin
+npx tauri android build --apk --debug --target x86_64   # 模拟器;真机改成 aarch64
+```
+
+内核交叉编译(Windows 上做,需要 CGO + NDK clang)与实机验证记录见 [docs/实施方案.md](docs/实施方案.md) §17,
+产物放 `core/android/{mihomo-amd64,mihomo-arm64}`(已 gitignore)。
+
 ### 调试技巧
 
 - 窗口内 WebView2 暴露 CDP:`tauri.conf.json` 里 `additionalBrowserArgs` 带 `--remote-debugging-port=9412`

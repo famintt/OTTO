@@ -133,8 +133,33 @@ pub fn start_inner(app: &AppHandle, state: &AppState, reset_restarts: bool) -> R
     let nodes = state.active_nodes();
     let cfg = state.work.join("config.yaml");
     let otter = crate::otter::socks_list(state);
-    std::fs::write(&cfg, crate::proxy::build_config(&eff, &nodes, &otter))
-        .map_err(|e| format!("写入配置失败: {e}"))?;
+
+    // Android:虚拟网卡只能由 VpnService 建,建好把 fd 交给子进程(mihomo 的 tun.file-descriptor)
+    #[cfg(target_os = "android")]
+    let tun_fd: Option<i32> = if eff.tun {
+        match crate::vpn::request_fd() {
+            Ok(fd) => {
+                state.push_log("info", format!("VPN 接口已建立(fd {fd})"));
+                Some(fd)
+            }
+            Err(e) => {
+                state.push_log("error", e.clone());
+                let mut rt = state.runtime.lock().unwrap();
+                rt.error = Some(e.clone());
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "android"))]
+    let tun_fd: Option<i32> = None;
+
+    std::fs::write(
+        &cfg,
+        crate::proxy::build_config_full(&eff, &nodes, &otter, tun_fd),
+    )
+    .map_err(|e| format!("写入配置失败: {e}"))?;
     if let Err(e) = validate_config(&exe, &state.work, &cfg) {
         state.push_log("error", e.clone());
         let mut rt = state.runtime.lock().unwrap();
@@ -231,6 +256,8 @@ pub fn stop(state: &AppState) -> CoreStatus {
         rt.down_speed = 0;
         rt.version = None;
     }
+    // Android:内核停了就关掉 VPN 接口,避免残留一个空转的 tun
+    crate::vpn::stop();
     status_of(state)
 }
 

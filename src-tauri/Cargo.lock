@@ -2224,6 +2224,8 @@ version = "1.3.0"
 dependencies = [
  "chrono",
  "if-addrs",
+ "jni",
+ "ndk-context",
  "rand 0.8.8",
  "reqwest 0.12.28",
  "serde",
