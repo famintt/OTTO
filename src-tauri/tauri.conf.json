@@ -1,0 +1,57 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "OTTO X",
+  "version": "0.1.0",
+  "identifier": "com.famintt.ottox",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://127.0.0.1:5183",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "OTTO X",
+        "width": 1160,
+        "height": 780,
+        "minWidth": 940,
+        "minHeight": 640,
+        "resizable": true,
+        "center": true,
+        "decorations": true,
+        "transparent": false,
+        "visible": true,
+        "additionalBrowserArgs": "--remote-debugging-port=9412 --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "SimpChinese"
+        ]
+      }
+    },
+    "shortDescription": "OTTO X — mihomo 内核代理客户端",
+    "longDescription": "基于 mihomo 内核的 Windows 代理客户端,支持 tuic / snell / anytls / vless,内置系统代理、TUN、订阅导入与节点延迟测试。",
+    "resources": {
+      "../core/mihomo.exe": "mihomo.exe"
+    },
+    "publisher": "famintt",
+    "copyright": "© 2025 famintt"
+  }
+}

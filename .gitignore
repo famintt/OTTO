@@ -1,0 +1,12 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+core/mihomo.exe
+core/mihomo.zip
+core_raw/
+.logs/
+release-body.md
+env.txt
+*.log
+.DS_Store
