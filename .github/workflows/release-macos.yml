@@ -67,7 +67,14 @@ jobs:
           set -o pipefail
           # 只让 tauri 产出 .app:它的 dmg 步骤会通过 AppleScript 指挥 Finder,在无图形会话的
           # runner 上经常报 "Finder got an error: ... (-1743)",所以 dmg 自己用 hdiutil 打。
-          pnpm tauri build --target ${{ matrix.triple }} --bundles app 2>&1 | tail -80
+          # 失败时把日志尾作为 ::error:: annotation 打出来——annotation 匿名可见,不需要登录读日志。
+          if ! pnpm tauri build --target ${{ matrix.triple }} --bundles app > build.log 2>&1; then
+            tail -60 build.log | sed 's/^/  /'
+            echo "构建失败,最后 25 行:"
+            tail -25 build.log | sed 's/%/%25/g' | sed 's/^/::error::/'
+            exit 1
+          fi
+          tail -25 build.log
           APP_DIR="src-tauri/target/${{ matrix.triple }}/release/bundle/macos"
           APP="$(ls -d "$APP_DIR"/*.app | head -1)"
           echo "app: $APP"
