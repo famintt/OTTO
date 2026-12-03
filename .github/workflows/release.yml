@@ -67,7 +67,7 @@ jobs:
           SIZE: ${{ steps.art.outputs.size }}
           TAG: ${{ github.ref_name }}
         run: |
-          $body = [System.IO.File]::ReadAllText(".github/release-body.md")
+          $body = [System.IO.File]::ReadAllText(".github/release-notes.md")
           $body = $body.Replace("{{TAG}}", $env:TAG).Replace("{{SETUP}}", $env:SETUP).Replace("{{SIZE}}", $env:SIZE).Replace("{{SHA}}", $env:SHA)
           [System.IO.File]::WriteAllText((Join-Path $PWD "release-body.md"), $body, (New-Object System.Text.UTF8Encoding($false)))
           Get-Content release-body.md
