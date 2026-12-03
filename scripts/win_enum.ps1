@@ -1,4 +1,4 @@
-param([string]$procName = "ottox")
+param([string]$procName = "OTTO")
 Add-Type @"
 using System;
 using System.Text;

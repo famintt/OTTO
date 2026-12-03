@@ -2,7 +2,7 @@
 
 #[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const VALUE_NAME: &str = "OTTOX";
+const VALUE_NAME: &str = "OTTO";
 
 #[cfg(windows)]
 pub fn set(enabled: bool) -> Result<(), String> {

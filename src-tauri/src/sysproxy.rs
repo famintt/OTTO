@@ -33,7 +33,7 @@ pub fn enable(port: u16) -> Result<(), String> {
     // 备份原值,便于还原
     let backup = std::env::var("APPDATA")
         .map(std::path::PathBuf::from)
-        .map(|p| p.join("OTTOX").join("sysproxy-backup.json"))
+        .map(|p| p.join("OTTO").join("sysproxy-backup.json"))
         .ok();
     if let Some(path) = &backup {
         if !path.exists() {
@@ -71,7 +71,7 @@ pub fn disable() -> Result<(), String> {
         .map_err(|e| format!("写入 ProxyEnable 失败: {e}"))?;
     // 有备份则还原服务器值
     if let Ok(appdata) = std::env::var("APPDATA") {
-        let path = std::path::Path::new(&appdata).join("OTTOX").join("sysproxy-backup.json");
+        let path = std::path::Path::new(&appdata).join("OTTO").join("sysproxy-backup.json");
         if let Ok(txt) = std::fs::read_to_string(&path) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
                 if let Some(server) = v.get("ProxyServer").and_then(|x| x.as_str()) {

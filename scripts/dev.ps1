@@ -1,4 +1,4 @@
-# OTTO X 开发启动:先起 Vite(5183),再起 Tauri 调试壳
+# OTTO 开发启动:先起 Vite(5183),再起 Tauri 调试壳
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $env:PATH = "$env:USERPROFILE\.cargo\bin;" + $env:PATH

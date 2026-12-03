@@ -1,6 +1,6 @@
 import zipfile, shutil, os
-src = r"D:/AI/DSH/ottox/core/mihomo.zip"
-dst = r"D:/AI/DSH/ottox/core"
+src = r"D:/AI/DSH/OTTO/core/mihomo.zip"
+dst = r"D:/AI/DSH/OTTO/core"
 with zipfile.ZipFile(src) as z:
     print(z.namelist())
     for n in z.namelist():

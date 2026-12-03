@@ -1,8 +1,15 @@
-# OTTO X
+# OTTO
 
 基于 **mihomo** 内核的 Windows 桌面代理客户端。界面参考 [Bettbox](https://github.com/appshubcc/Bettbox) 的卡片式分栏布局(侧边图标栏 + 卡片流),内核用 mihomo,外壳与全部 UI 用 **Rust + Tauri v2 + React 18 + TypeScript** 实现。
 
 ![首页(浅色)](docs/home.png)
+
+> 版本 **1.0.0** · Windows x86_64 · 安装包内置 mihomo v1.19.34,无需另装内核。
+
+## 下载安装
+
+从 [Releases](https://github.com/famintt/OTTO/releases/latest) 下载 `OTTO_1.0.0_x64-setup.exe`,双击安装(当前用户安装,免管理员)。首次启动即自动识别自带的 mihomo 内核;
+需要 TUN 虚拟网卡时,以管理员身份运行 `OTTO.exe`。
 
 ## 特性
 
@@ -38,7 +45,7 @@
 ## 目录结构
 
 ```
-ottox/
+OTTO/
 ├── src/                       # 前端(React + TS)
 │   ├── pages/                 # 首页 / 代理 / 订阅 / 连接 / 规则 / 日志 / 设置
 │   ├── components/ui.tsx      # Card / Toggle / Segmented / Sparkline / Ring / Icons
@@ -67,7 +74,7 @@ pnpm tauri build         # 产出 NSIS 安装包
 
 依赖:Rust 1.80+、MSVC Build Tools、WebView2 Runtime(Win11 自带)、Node 18+ / pnpm、Python 3(仅脚本)。
 
-内核查找顺序:`<exe 目录>/mihomo.exe` → `<exe 目录>/core/mihomo.exe` → `<exe 目录>/resources/mihomo.exe` → `%APPDATA%\OTTOX\work\mihomo.exe`。开发期把 `core/mihomo.exe` 复制到 `src-tauri/target/debug/` 即可被识别。
+内核查找顺序:`<exe 目录>/mihomo.exe` → `<exe 目录>/core/mihomo.exe` → `<exe 目录>/resources/mihomo.exe` → `%APPDATA%\OTTO\work\mihomo.exe`。开发期把 `core/mihomo.exe` 复制到 `src-tauri/target/debug/` 即可被识别。
 
 ### 调试技巧
 
@@ -79,10 +86,10 @@ pnpm tauri build         # 产出 NSIS 安装包
 
 | 内容 | 路径 |
 | --- | --- |
-| 设置 | `%APPDATA%\OTTOX\settings.json` |
-| 订阅与节点 | `%APPDATA%\OTTOX\profiles.json` |
-| 生成的内核配置 | `%APPDATA%\OTTOX\work\config.yaml` |
-| 系统代理备份 | `%APPDATA%\OTTOX\sysproxy-backup.json` |
+| 设置 | `%APPDATA%\OTTO\settings.json` |
+| 订阅与节点 | `%APPDATA%\OTTO\profiles.json` |
+| 生成的内核配置 | `%APPDATA%\OTTO\work\config.yaml` |
+| 系统代理备份 | `%APPDATA%\OTTO\sysproxy-backup.json` |
 
 控制端口(默认 9090)与混合端口(默认 7890)被占用时会自动向后顺延,并在日志里提示实际端口。external-controller 只监听 `127.0.0.1`,secret 每次安装随机生成。
 

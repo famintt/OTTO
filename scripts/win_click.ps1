@@ -1,4 +1,4 @@
-param([int]$x = 100, [int]$y = 100, [string]$procName = "ottox")
+param([int]$x = 100, [int]$y = 100, [string]$procName = "OTTO")
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;

@@ -22,7 +22,7 @@ export default function Settings() {
   const applyTheme = (dark: boolean) => {
     setThemed(dark);
     document.documentElement.dataset.theme = dark ? "dark" : "light";
-    localStorage.setItem("ottox.theme", dark ? "dark" : "light");
+    localStorage.setItem("otto.theme", dark ? "dark" : "light");
   };
 
   if (!s) return <Card><div className="empty">设置加载中…</div></Card>;
@@ -63,9 +63,9 @@ export default function Settings() {
             <span className="tag">{info?.core_version ?? "未运行"}</span></div>
           <div className="row"><div className="grow"><div className="name">工作目录</div>
             <div className="meta" style={{ wordBreak: "break-all" }}>{info?.work_dir || "—"}</div></div></div>
-          <div className="row"><div className="grow"><div className="name">OTTO X 版本</div>
+          <div className="row"><div className="grow"><div className="name">OTTO 版本</div>
             <div className="meta">Rust + Tauri 2 · 前端 React 18</div></div>
-            <span className="tag">v{info?.version ?? "0.1.0"}</span></div>
+            <span className="tag">v{info?.version ?? "1.0.0"}</span></div>
         </div>
       </Card>
 

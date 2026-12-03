@@ -518,7 +518,7 @@ pub fn build_config(settings: &Settings, nodes: &[Node]) -> String {
     ];
     put(&mut root, "rules", Value::Sequence(rules));
 
-    let mut head = String::from("# 由 OTTO X 生成,请勿手工编辑\n");
+    let mut head = String::from("# 由 OTTO 生成,请勿手工编辑\n");
     head.push_str(&serde_yaml::to_string(&root).unwrap_or_default());
     head
 }

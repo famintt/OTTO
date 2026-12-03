@@ -29,7 +29,7 @@ export default function App() {
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
-    const saved = localStorage.getItem("ottox.theme");
+    const saved = localStorage.getItem("otto.theme");
     if (saved) document.documentElement.dataset.theme = saved;
   }, []);
 

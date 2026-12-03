@@ -2,7 +2,7 @@ name: release
 
 on:
   push:
-    tags: ["OTTO_X_v*", "v*"]
+    tags: ["OTTO_v*", "v*"]
   workflow_dispatch:
 
 permissions:
@@ -65,7 +65,7 @@ jobs:
           $vars = @{}
           Get-Content env.txt | ForEach-Object { $k, $v = $_ -split "=", 2; $vars[$k] = $v }
           $body = @"
-          ## OTTO X ${{ github.ref_name }}
+          ## OTTO ${{ github.ref_name }}
 
           基于 mihomo 内核的 Windows 桌面代理客户端(Rust + Tauri 2 + React 18)。
           支持的协议:`vless` / `tuic` / `snell` / `anytls`,内核 mihomo v1.19.34 已内置于安装包。
@@ -85,7 +85,7 @@ jobs:
       - name: 发布
         uses: softprops/action-gh-release@v2
         with:
-          name: OTTO X ${{ github.ref_name }}
+          name: OTTO ${{ github.ref_name }}
           body_path: release-body.md
           files: src-tauri/target/release/bundle/nsis/*.exe
           make_latest: true

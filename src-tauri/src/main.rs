@@ -160,7 +160,7 @@ fn profiles_list(state: State<AppState>) -> Vec<Profile> {
 async fn fetch_subscription(url: &str) -> Result<String, String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(25))
-        .user_agent("OTTOX/0.1 (clash-meta)")
+        .user_agent("OTTO/1.0 (clash-meta)")
         .build()
         .map_err(|e| e.to_string())?;
     let resp = client
@@ -444,13 +444,13 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItemBuilder::with_id("show", "显示主界面").build(app)?;
     let start = MenuItemBuilder::with_id("start", "启动内核").build(app)?;
     let stop = MenuItemBuilder::with_id("stop", "停止内核").build(app)?;
-    let quit = MenuItemBuilder::with_id("quit", "退出 OTTO X").build(app)?;
+    let quit = MenuItemBuilder::with_id("quit", "退出 OTTO").build(app)?;
     let menu = MenuBuilder::new(app)
         .items(&[&show, &start, &stop, &quit])
         .build()?;
 
     let mut builder = TrayIconBuilder::with_id("tray-main")
-        .tooltip("OTTO X")
+        .tooltip("OTTO")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| {
@@ -509,7 +509,7 @@ fn main() {
             let _ = std::fs::create_dir_all(&work_default);
             let _ = std::fs::create_dir_all(&dir_default);
             let st = app.state::<AppState>();
-            st.push_log("info", "OTTO X 已启动");
+            st.push_log("info", "OTTO 已启动");
             let cfg = st.active_profile();
             if let Some(p) = cfg {
                 st.push_log("info", format!("当前配置:{} · {} 节点", p.name, p.node_count));
@@ -574,7 +574,7 @@ fn main() {
             core_path_info
         ])
         .build(tauri::generate_context!())
-        .expect("error while running OTTO X");
+        .expect("error while running OTTO");
 
     // 退出时确保内核子进程一并结束,避免残留 mihomo 占用端口
     app.run(|handle, event| {

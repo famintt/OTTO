@@ -1,4 +1,4 @@
-param([string]$out = "D:/AI/DSH/ottox/.logs/win.png", [string]$procName = "ottox")
+param([string]$out = "D:/AI/DSH/OTTO/.logs/win.png", [string]$procName = "OTTO")
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System;
