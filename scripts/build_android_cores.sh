@@ -58,8 +58,10 @@ if ! command -v cargo-ndk >/dev/null 2>&1; then
   cargo install cargo-ndk --locked
 fi
 export ANDROID_NDK_HOME="$ANDROID_NDK_HOME"
-cargo ndk -t x86_64 -t arm64-v8a -o "$OUT/otter" \
-  build --release --manifest-path "$WORK/otter/android/otter-android/Cargo.toml" \
+# 必须在 crate 目录里跑:cargo-ndk 内部用 cwd 解析 workspace,只给 --manifest-path 会报
+# "could not find Cargo.toml in <上一个 cd 的目录>"
+cd "$WORK/otter/android/otter-android"
+cargo ndk -t x86_64 -t arm64-v8a -o "$OUT/otter" build --release \
   || { echo "cargo ndk 失败"; find "$OUT" -maxdepth 3 | head -40; exit 1; }
 echo "cargo-ndk 输出:"
 find "$OUT/otter" -maxdepth 2 -type f | head -20
