@@ -56,9 +56,21 @@ for pair in "x86_64 x86_64-linux-android x86_64" "arm64 aarch64-linux-android ar
   set -- $pair
   arch="$1"; triple="$2"; abi="$3"
   echo "   -> $abi"
+  # cc-rs 会自己拼 "<triple>-clang"(不带 API level)去找编译器,所以造一个 shim 目录放别名,
+  # 同时把社区惯用的 CC_<triple> 与 CC_<triple_下划线> 两种变量都设上。
+  SHIM="$WORK/shim-$abi"
+  mkdir -p "$SHIM"
+  ln -sf "$BIN/${triple}26-clang" "$SHIM/${triple}-clang"
+  ln -sf "$BIN/llvm-ar" "$SHIM/llvm-ar"
+  ln -sf "$BIN/llvm-ranlib" "$SHIM/llvm-ranlib"
   env \
-    "CC_${arch}_linux_android=$BIN/${triple}26-clang" \
-    "AR_${arch}_linux_android=$BIN/llvm-ar" \
+    PATH="$SHIM:$PATH" \
+    CC="$SHIM/${triple}-clang" \
+    AR="$SHIM/llvm-ar" \
+    "CC_${triple}=$SHIM/${triple}-clang" \
+    "AR_${triple}=$SHIM/llvm-ar" \
+    "CC_${arch}_linux_android=$SHIM/${triple}-clang" \
+    "AR_${arch}_linux_android=$SHIM/llvm-ar" \
     "CARGO_TARGET_$(echo "$triple" | tr 'a-z-' 'A-Z_')_LINKER=$BIN/${triple}26-clang" \
     cargo build --release --target "$triple"
   cp "$WORK/otter/target/$triple/release/libotter_android.so" "$OUT/otter/$abi/libotter_android.so"
