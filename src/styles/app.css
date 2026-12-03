@@ -174,7 +174,13 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
   .rail-logo, .rail-spacer { display: none; }
   .rail-item { width: auto; flex: 1; padding: 6px 0 4px; border-radius: 10px; }
   .rail-item span { font-size: 9.5px; }
-  .topbar { height: 48px; padding: 0 14px; gap: 8px; }
+  /* 手机上窗口延伸到状态栏下方:给顶栏留出状态栏高度,避免标题/按钮被遮挡 */
+  .topbar {
+    height: auto;
+    min-height: 48px;
+    padding: calc(30px + env(safe-area-inset-top, 0px)) 14px 10px;
+    gap: 8px;
+  }
   .topbar .hint { display: none; }
   .content { padding: 12px 12px calc(16px + env(safe-area-inset-bottom, 0px)); }
   .card { padding: 12px; border-radius: 14px; }

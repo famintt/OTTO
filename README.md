@@ -4,12 +4,19 @@
 
 ![首页(浅色)](docs/home.png)
 
-> 版本 **1.2.1** · Windows x86_64 · 安装包内置 mihomo v1.19.34 与官方 otter-client v0.2.6,无需另装内核。
+> 版本 **1.3.0** · Windows x86_64 / macOS(arm64 + x64)· 安装包内置 mihomo v1.19.34 与官方 otter-client v0.2.6,无需另装内核。Android 端界面已可运行,内核与 otter 的嵌入式移植进行中。
 
 ## 下载安装
 
-从 [Releases](https://github.com/famintt/OTTO/releases/latest) 下载 `OTTO_1.2.1_x64-setup.exe`,双击安装(当前用户安装,免管理员)。首次启动即自动识别自带的 mihomo 内核;
-需要 TUN 虚拟网卡时,以管理员身份运行 `OTTO.exe`。
+从 [Releases](https://github.com/famintt/OTTO/releases/latest) 下载对应平台的包:
+
+| 平台 | 资产 | 说明 |
+| --- | --- | --- |
+| Windows 10/11 x64 | `OTTO_1.3.0_x64-setup.exe` | 双击安装(当前用户安装,免管理员);需要 TUN 时以管理员身份运行 |
+| macOS 11+ (Apple Silicon) | `OTTO_1.3.0_aarch64.dmg` | 拖进「应用程序」;未做公证,首次打开请右键「打开」 |
+| macOS 11+ (Intel) | `OTTO_1.3.0_x64.dmg` | 同上 |
+
+首次启动即自动识别自带的 mihomo 内核。macOS 版设置系统代理会弹一次管理员密码框(走 `networksetup`),备份原值可还原。
 
 ## 特性
 
@@ -19,7 +26,7 @@
 - **订阅页**:订阅 URL 或单条节点链接导入,自动 base64 解码、多协议混合订阅、本地持久化、手动更新
 - **Otter 协议桥接**:mihomo 本身不支持 otter 的私有握手,OTTO 托管官方 `otter-client.exe` 作二级内核,把它开出的本地 SOCKS5 并入「Otter」出站,与其它协议共用分组与分流规则。**otter 节点完全由订阅驱动**:订阅里夹带的 `otter://` 链接会在导入/启用配置时自动识别并拉起(一条链接一个实例,对应 Otter / Otter 2 …),切换到不含 otter 的配置会自动停掉;设置页只展示二级内核状态,不再需要手工粘贴链接
 - **连接 / 规则 / 日志**:直接映射 mihomo 的 `/connections`、`/rules` 与日志流
-- **系统集成**:系统代理(HKCU Internet Settings + `InternetSetOption` 广播,原值备份可还原)、开机自启(注册表 Run)、托盘图标与菜单、关闭窗口收进托盘、TUN 虚拟网卡
+- **系统集成**:系统代理(Windows:HKCU Internet Settings + `InternetSetOption` 广播;macOS:`networksetup` + osascript 提权;两边都备份原值可还原)、开机自启(Windows 注册表 Run / macOS LaunchAgent)、托盘图标与菜单(仅桌面)、关闭窗口收进托盘、TUN 虚拟网卡
 - **主题**:浅色 / 深色两套设计变量,即时切换并持久化
 
 ## 支持的协议
@@ -54,7 +61,8 @@ OTTO/
 │   ├── ipc.ts                 # invoke 封装 + 类型 + 字节/时长格式化
 │   └── styles/                # tokens.css(浅/深主题)+ app.css
 ├── src-tauri/                 # Rust 外壳
-│   ├── src/main.rs            # 命令注册、托盘、窗口行为、系统代理命令
+│   ├── src/main.rs            # 桌面入口(5 行):调用 lib.rs 的 run()
+│   ├── src/lib.rs             # 命令注册、托盘、窗口行为、启动流程(mobile_entry_point)
 │   ├── src/core.rs            # mihomo 生命周期、配置生成、external-controller 客户端、看门狗
 │   ├── src/proxy.rs           # 四协议 URI → mihomo outbound 映射 + 单元测试
 │   ├── src/otter.rs           # otter 桥接:托管 otter-client.exe(import/run)+ SOCKS 就绪探测
@@ -102,7 +110,8 @@ pnpm tauri build         # 产出 NSIS 安装包
 - **Otter 节点需要二级内核**:otter 是私有协议,mihomo 不直接支持。OTTO 靠安装包内的 `otter-client.exe` 桥接;若该文件缺失,`otter_start` 会返回「未找到 otter-client.exe」并在日志提示。otter 链接只从当前配置的订阅里读取(不再提供手填入口);每条链接一个进程,本地 SOCKS 端口从 17800 起自动顺延(最多顺延 400 个)。
 - **TUN 需要管理员权限**:非管理员启动内核时 mihomo 无法创建虚拟网卡,日志会给出可读错误。建议以管理员身份运行,或先只开系统代理。
 - 强杀进程(kill -9 / 任务管理器结束进程树失败)可能残留 mihomo 子进程;正常退出与托盘「退出」都会回收。若发现端口被占,先结束遗留的 `mihomo.exe`。
-- 仅 Windows 目标(系统代理、自启、托盘均走 Win32 实现)。
+- **平台范围**:Windows 与 macOS 功能完整;Android 目前是「界面可跑」阶段(M6.0 骨架 + 移动布局已合并),内核与 otter 需要以库方式嵌入,正在做。托盘图标仅桌面平台。
+- **macOS 未签名/未公证**(无 Apple 开发者账号):dmg 由 CI 以 ad-hoc 签名构建,首次打开需右键「打开」;TUN 需要 sudo 权限,mihomo 从管理员 shell 启动才能建虚拟网卡。
 
 ## 里程碑
 
@@ -114,6 +123,9 @@ pnpm tauri build         # 产出 NSIS 安装包
 | M3 | 首页可视化(速度曲线、环形、连接数、内存) | ✅ |
 | M4 | 系统代理、TUN、开机自启、托盘、关闭收托盘 | ✅ |
 | M5 | NSIS 安装包、CI 发布、文档 | ✅ |
+| M6 | 三端骨架:lib.rs 拆分、macOS 配置与 dmg CI、Android 工程与移动布局 | ✅ |
+| M7 | Android 嵌入式内核(core-mobile)+ otter JNI 库接入 | 🚧 |
+| M8 | iOS 代码就绪(无 Apple 账号,仅编译通过) | ⏳ |
 
 设计与决策细节见 [docs/实施方案.md](docs/实施方案.md)。
 
