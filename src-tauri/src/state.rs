@@ -83,11 +83,47 @@ pub struct AppState {
     pub otter: Mutex<OtterRuntime>,
 }
 
+static DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// 移动端在 setup 里用 Tauri 的 app_data_dir 覆盖(Android: /data/data/<pkg>/files)
+pub fn set_app_dir(p: PathBuf) {
+    let _ = DIR_OVERRIDE.set(p);
+}
+
+/// 各平台的默认数据目录(桌面端保持历史位置 %APPDATA%\OTTO,老用户数据不丢)
+fn default_app_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("OTTO_DATA_DIR") {
+        return PathBuf::from(p);
+    }
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        return base.join("OTTO");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        return home.join("Library").join("Application Support").join("com.famintt.otto");
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
+    {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+            .unwrap_or_else(|| PathBuf::from("."));
+        return base.join("OTTO");
+    }
+    #[allow(unreachable_code)]
+    PathBuf::from(".")
+}
+
 pub fn app_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("OTTO")
+    if let Some(p) = DIR_OVERRIDE.get() {
+        return p.clone();
+    }
+    default_app_dir()
 }
 
 impl AppState {

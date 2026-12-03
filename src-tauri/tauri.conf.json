@@ -47,6 +47,9 @@
         ]
       }
     },
+    "android": {
+      "minSdkVersion": 26
+    },
     "shortDescription": "OTTO — mihomo 内核代理客户端",
     "longDescription": "基于 mihomo 内核的 Windows 代理客户端,支持 tuic / snell / anytls / vless 与 otter(经官方 otter-client 二级内核桥接),内置系统代理、TUN、订阅导入与节点延迟测试。",
     "resources": {

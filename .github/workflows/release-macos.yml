@@ -1,0 +1,103 @@
+name: Release (macOS dmg)
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["OTTO_v*", "v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - triple: aarch64-apple-darwin
+            asset: mihomo-darwin-arm64-v1.19.34.gz
+            label: aarch64
+          - triple: x86_64-apple-darwin
+            asset: mihomo-darwin-amd64-v1.19.34.gz
+            label: x64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: ${{ matrix.triple }}
+
+      # CI 直连 crates.io:本机 .cargo/config.toml 指向的 rsproxy 镜像在境外 runner 上会 502/504
+      - name: 去掉国内 cargo 镜像
+        run: |
+          rm -f src-tauri/.cargo/config.toml
+          echo "CARGO_NET_RETRY=5" >> "$GITHUB_ENV"
+
+      - name: 准备 mihomo 内核(darwin)
+        run: |
+          set -euo pipefail
+          mkdir -p core
+          curl -fsSL -o /tmp/mihomo.gz "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/${{ matrix.asset }}"
+          gunzip -c /tmp/mihomo.gz > core/mihomo
+          chmod 755 core/mihomo
+          # Apple Silicon 上未签名的 Mach-O 会被直接 Killed: 9;Tauri 不会签 bundle.resources
+          codesign --force --sign - core/mihomo
+          core/mihomo -v || true
+
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 构建 dmg
+        run: pnpm tauri build --target ${{ matrix.triple }} --config src-tauri/tauri.macos.conf.json
+
+      - name: 收集产物
+        id: art
+        run: |
+          set -euo pipefail
+          DMG=$(ls src-tauri/target/${{ matrix.triple }}/release/bundle/dmg/*.dmg | head -1)
+          NEW="$(dirname "$DMG")/OTTO_${{ github.ref_name }}_${{ matrix.label }}.dmg"
+          cp "$DMG" "$NEW"
+          echo "dmg=$NEW" >> "$GITHUB_OUTPUT"
+          echo "name=$(basename "$NEW")" >> "$GITHUB_OUTPUT"
+          echo "sha=$(shasum -a 256 "$NEW" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "size=$(stat -f%z "$NEW")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: otto-macos-${{ matrix.label }}
+          path: ${{ steps.art.outputs.dmg }}
+
+      - name: 发布到 Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          make_latest: false
+          append_body: true
+          fail_on_unmatched_files: true
+          files: ${{ steps.art.outputs.dmg }}
+          body: |
+            ### macOS(${{ matrix.label }},未签名)
+
+            下载 `${{ steps.art.outputs.name }}`(${{ steps.art.outputs.size }} 字节,SHA256 `${{ steps.art.outputs.sha }}`)后:
+
+            1. 打开 dmg,把 OTTO 拖进「应用程序」;
+            2. 首次启动会被 Gatekeeper 拦住 → 「系统设置 → 隐私与安全性 → 仍要打开」;
+               或终端执行 `xattr -dr com.apple.quarantine /Applications/OTTO.app`;
+            3. 未做公证(无 Apple 开发者账号),系统代理/TUN 需要输入管理员密码。

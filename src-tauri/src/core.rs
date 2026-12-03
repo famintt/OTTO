@@ -6,9 +6,9 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::model::{Connection, CoreStatus, ProxyNode, Snapshot};
 use crate::state::AppState;
 
-/// mihomo 可执行文件名
+/// mihomo 可执行文件名(macOS/Linux 无 .exe 后缀)
 fn core_name() -> &'static str {
-    "mihomo.exe"
+    if cfg!(windows) { "mihomo.exe" } else { "mihomo" }
 }
 
 pub fn core_path(state: &AppState) -> Option<std::path::PathBuf> {
@@ -18,6 +18,8 @@ pub fn core_path(state: &AppState) -> Option<std::path::PathBuf> {
             candidates.push(dir.join(core_name()));
             candidates.push(dir.join("core").join(core_name()));
             candidates.push(dir.join("resources").join(core_name()));
+            // macOS .app:可执行在 Contents/MacOS,而 bundle.resources 落在 Contents/Resources
+            candidates.push(dir.join("..").join("Resources").join(core_name()));
         }
     }
     candidates.push(state.work.join(core_name()));

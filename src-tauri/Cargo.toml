@@ -6,6 +6,11 @@ authors = ["famintt"]
 edition = "2021"
 rust-version = "1.77"
 
+# 桌面端是 bin;移动端(Android/iOS)必须提供 lib 入口,crate-type 三件套是 Tauri 的硬要求
+[lib]
+name = "otto_lib"
+crate-type = ["lib", "staticlib", "cdylib"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -18,9 +23,11 @@ tokio = { version = "1", features = ["process", "time", "sync", "rt-multi-thread
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 chrono = "0.4"
 thiserror = "2"
-winreg = "0.52"
 if-addrs = "0.13"
 rand = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
 
 [profile.release]
 codegen-units = 1

@@ -18,7 +18,9 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::model::{OtterNodeStatus, OtterStatus};
 use crate::state::{AppState, OtterInstance, OtterRuntime};
 
-const EXE_NAME: &str = "otter-client.exe";
+fn exe_name() -> &'static str {
+    if cfg!(windows) { "otter-client.exe" } else { "otter-client" }
+}
 const BASE_SOCKS_PORT: u16 = 17800;
 
 pub fn exe_path(state: &AppState) -> Option<PathBuf> {
@@ -31,13 +33,13 @@ pub fn exe_path(state: &AppState) -> Option<PathBuf> {
     let mut cands: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            cands.push(dir.join(EXE_NAME));
-            cands.push(dir.join("otter").join(EXE_NAME));
-            cands.push(dir.join("resources").join(EXE_NAME));
+            cands.push(dir.join(exe_name()));
+            cands.push(dir.join("otter").join(exe_name()));
+            cands.push(dir.join("resources").join(exe_name()));
         }
     }
-    cands.push(state.work.join(EXE_NAME));
-    cands.push(state.dir.join("otter").join(EXE_NAME));
+    cands.push(state.work.join(exe_name()));
+    cands.push(state.dir.join("otter").join(exe_name()));
     cands.into_iter().find(|p| p.is_file())
 }
 
@@ -249,8 +251,9 @@ pub fn start_all(app: &AppHandle, state: &AppState, links: &[String]) -> Result<
 
     let exe = exe_path(state).ok_or_else(|| {
         format!(
-            "未找到 {EXE_NAME}。OTTO 不重写 otter 协议,需要官方 otter 客户端作为二级内核:\n\
-             把它放到 {}\n(或与 OTTO.exe 同目录、或设置环境变量 OTTO_OTTER_EXE 指向它)",
+            "未找到 {}。OTTO 不重写 otter 协议,需要官方 otter 客户端作为二级内核:\n\
+             把它放到 {}\n(或与 OTTO 同目录、或设置环境变量 OTTO_OTTER_EXE 指向它)",
+            exe_name(),
             state.dir.join("otter").display()
         )
     })?;
