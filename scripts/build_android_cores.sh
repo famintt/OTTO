@@ -51,33 +51,16 @@ echo "==> otter JNI 库"
 if [ ! -d "$WORK/otter/.git" ]; then
   git clone --depth 1 "$OTTER_REPO" "$WORK/otter"
 fi
-cd "$WORK/otter/android/otter-android"
-for pair in "x86_64 x86_64-linux-android x86_64" "arm64 aarch64-linux-android arm64-v8a"; do
-  set -- $pair
-  arch="$1"; triple="$2"; abi="$3"
-  echo "   -> $abi"
-  # cc-rs 会自己拼 "<triple>-clang"(不带 API level)去找编译器,所以造一个 shim 目录放别名,
-  # 同时把社区惯用的 CC_<triple> 与 CC_<triple_下划线> 两种变量都设上。
-  # 注意:不能用 symlink —— NDK 的 <triple>26-clang 是个包装脚本,内部按自己的 dirname 找 clang,
-  # 走 symlink 会让 dirname 变成 shim 目录从而找不到 clang。这里写成 exec 转发脚本。
-  SHIM="$WORK/shim-$abi"
-  mkdir -p "$SHIM"
-  printf '#!/bin/sh\nexec "%s" "$@"\n' "$BIN/${triple}26-clang" > "$SHIM/${triple}-clang"
-  printf '#!/bin/sh\nexec "%s" "$@"\n' "$BIN/llvm-ar" > "$SHIM/llvm-ar"
-  printf '#!/bin/sh\nexec "%s" "$@"\n' "$BIN/llvm-ranlib" > "$SHIM/llvm-ranlib"
-  chmod +x "$SHIM/${triple}-clang" "$SHIM/llvm-ar" "$SHIM/llvm-ranlib"
-  env \
-    PATH="$SHIM:$PATH" \
-    CC="$SHIM/${triple}-clang" \
-    AR="$SHIM/llvm-ar" \
-    "CC_${triple}=$SHIM/${triple}-clang" \
-    "AR_${triple}=$SHIM/llvm-ar" \
-    "CC_${arch}_linux_android=$SHIM/${triple}-clang" \
-    "AR_${arch}_linux_android=$SHIM/llvm-ar" \
-    "CARGO_TARGET_$(echo "$triple" | tr 'a-z-' 'A-Z_')_LINKER=$BIN/${triple}26-clang" \
-    cargo build --release --target "$triple"
-  cp "$WORK/otter/target/$triple/release/libotter_android.so" "$OUT/otter/$abi/libotter_android.so"
-done
+# 手写 CC/AR/LINKER 会被 cc-rs 的 NDK 自动探测覆盖(它会自己拼 "<triple>-clang" 去 PATH 里找),
+# 在 CI(Linux)上表现为 ring 构建 127;统一交给 cargo-ndk,它会正确设置工具链并按 abi 拷 .so。
+if ! command -v cargo-ndk >/dev/null 2>&1; then
+  echo "安装 cargo-ndk…"
+  cargo install cargo-ndk --locked
+fi
+export ANDROID_NDK_HOME="$ANDROID_NDK_HOME"
+cargo ndk -t x86_64 -t arm64-v8a -o "$OUT/otter" \
+  build --release --manifest-path "$WORK/otter/android/otter-android/Cargo.toml"
+ls -la "$OUT/otter"/*
 
 echo "==> 完成"
 ls -la "$OUT" "$OUT/otter/x86_64" "$OUT/otter/arm64-v8a"

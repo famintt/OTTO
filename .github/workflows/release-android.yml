@@ -68,6 +68,11 @@ jobs:
           } >> "$GITHUB_ENV"
 
       # 内核(mihomo)与 otter JNI 库都从源码交叉编译到 core/android/
+      - name: 安装 cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
       - name: 缓存 Go 模块
         uses: actions/cache@v4
         with:
