@@ -58,11 +58,14 @@ for pair in "x86_64 x86_64-linux-android x86_64" "arm64 aarch64-linux-android ar
   echo "   -> $abi"
   # cc-rs 会自己拼 "<triple>-clang"(不带 API level)去找编译器,所以造一个 shim 目录放别名,
   # 同时把社区惯用的 CC_<triple> 与 CC_<triple_下划线> 两种变量都设上。
+  # 注意:不能用 symlink —— NDK 的 <triple>26-clang 是个包装脚本,内部按自己的 dirname 找 clang,
+  # 走 symlink 会让 dirname 变成 shim 目录从而找不到 clang。这里写成 exec 转发脚本。
   SHIM="$WORK/shim-$abi"
   mkdir -p "$SHIM"
-  ln -sf "$BIN/${triple}26-clang" "$SHIM/${triple}-clang"
-  ln -sf "$BIN/llvm-ar" "$SHIM/llvm-ar"
-  ln -sf "$BIN/llvm-ranlib" "$SHIM/llvm-ranlib"
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$BIN/${triple}26-clang" > "$SHIM/${triple}-clang"
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$BIN/llvm-ar" > "$SHIM/llvm-ar"
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$BIN/llvm-ranlib" > "$SHIM/llvm-ranlib"
+  chmod +x "$SHIM/${triple}-clang" "$SHIM/llvm-ar" "$SHIM/llvm-ranlib"
   env \
     PATH="$SHIM:$PATH" \
     CC="$SHIM/${triple}-clang" \
