@@ -156,3 +156,30 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
 
 .ring { transform: rotate(-90deg); }
 .section-title { font-size: 12px; color: var(--text-dim); margin: 18px 0 8px; letter-spacing: .04em; text-transform: uppercase; }
+
+/* ---------- 移动端(Android / iOS):左侧边栏改为底部标签栏 ---------- */
+@media (max-width: 720px) {
+  .shell { grid-template-columns: 1fr; grid-template-rows: 1fr auto; }
+  .main { order: 1; }
+  .rail {
+    order: 2;
+    flex-direction: row;
+    justify-content: space-around;
+    align-items: stretch;
+    border-right: 0;
+    border-top: 1px solid var(--card-border);
+    padding: 4px 2px calc(4px + env(safe-area-inset-bottom, 0px));
+    gap: 0;
+  }
+  .rail-logo, .rail-spacer { display: none; }
+  .rail-item { width: auto; flex: 1; padding: 6px 0 4px; border-radius: 10px; }
+  .rail-item span { font-size: 9.5px; }
+  .topbar { height: 48px; padding: 0 14px; gap: 8px; }
+  .topbar .hint { display: none; }
+  .content { padding: 12px 12px calc(16px + env(safe-area-inset-bottom, 0px)); }
+  .card { padding: 12px; border-radius: 14px; }
+  .grid-home { gap: 10px; }
+  .span-8, .span-6, .span-4, .span-3 { grid-column: span 12; }
+  .card.speed { height: 176px; }
+  .card.speed .spark-wrap { height: 100px !important; }
+}

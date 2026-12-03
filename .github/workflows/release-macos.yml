@@ -63,7 +63,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: 构建 dmg
-        run: pnpm tauri build --target ${{ matrix.triple }} --config src-tauri/tauri.macos.conf.json
+        run: pnpm tauri build --target ${{ matrix.triple }}
 
       - name: 收集产物
         id: art
