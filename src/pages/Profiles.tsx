@@ -39,7 +39,7 @@ export default function Profiles() {
           <button className="btn primary" onClick={add} disabled={busy}>{busy ? "导入中…" : "导入"}</button>
         </div>
         <div className="hint" style={{ marginTop: 8 }}>
-          支持 TUIC / Snell / AnyTLS / VLESS(含 Reality、WS、gRPC)。订阅里的其他协议会被自动跳过。
+          支持 TUIC / Snell / AnyTLS / VLESS(含 Reality、WS、gRPC),以及 otter:// 节点(订阅里夹带的会自动拉起 otter 二级内核)。其他协议会被自动跳过。
         </div>
         {err ? <div className="hint" style={{ color: "var(--err)", marginTop: 8 }}>{err}</div> : null}
       </Card>
@@ -58,7 +58,8 @@ export default function Profiles() {
                 <div className="grow">
                   <div className="name">{p.name} {active === p.id ? <span className="tag" style={{ marginLeft: 6 }}>使用中</span> : null}</div>
                   <div className="meta">
-                    {p.kind === "remote" ? (p.url ?? "") : "本地节点"} · {p.node_count} 节点 ·{" "}
+                    {p.kind === "remote" ? (p.url ?? "") : "本地节点"} · {p.node_count} 节点
+                    {(p.otter_links?.length ?? 0) > 0 ? ` + ${p.otter_links!.length} otter` : ""} ·{" "}
                     {new Date(p.updated_at * 1000).toLocaleString("zh-CN", { hour12: false })}
                   </div>
                 </div>

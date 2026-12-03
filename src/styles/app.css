@@ -46,14 +46,14 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
 .rail-item span { font-size: 10.5px; letter-spacing: 0.02em; }
 .rail-spacer { flex: 1; }
 
-.main { display: flex; flex-direction: column; min-width: 0; }
+.main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .topbar {
   height: 52px; display: flex; align-items: center; gap: 10px;
   padding: 0 22px; border-bottom: 1px solid var(--card-border); background: var(--bg-elev);
 }
 .topbar h1 { font-size: 15px; font-weight: 600; margin: 0; letter-spacing: 0.01em; }
 .topbar .spacer { flex: 1; }
-.content { flex: 1; overflow-y: auto; padding: 20px 22px 28px; }
+.content { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 22px 28px; }
 .content::-webkit-scrollbar { width: 10px; }
 .content::-webkit-scrollbar-thumb { background: var(--card-border); border-radius: 8px; border: 3px solid transparent; background-clip: content-box; }
 

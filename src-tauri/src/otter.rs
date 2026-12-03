@@ -4,6 +4,9 @@
 //! 这里不重写协议,而是托管官方 `otter-client.exe` 作为「二级内核」,
 //! 把它暴露的本地 SOCKS5 端口当成 mihomo 的一条 socks5 出站,
 //! 于是 otter 节点可以和 vless/tuic/snell/anytls 混在同一套分组与规则里。
+//!
+//! 订阅里夹带的 `otter://` 链接会被 `proxy::otter_uris` 提取出来,
+//! 一条链接一个实例(一个进程 + 一个 SOCKS 端口),因此这里支持多实例。
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -12,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::model::OtterStatus;
-use crate::state::AppState;
+use crate::model::{OtterNodeStatus, OtterStatus};
+use crate::state::{AppState, OtterInstance, OtterRuntime};
 
 const EXE_NAME: &str = "otter-client.exe";
 const BASE_SOCKS_PORT: u16 = 17800;
@@ -66,29 +69,54 @@ fn socks_alive(port: u16) -> bool {
     .is_ok()
 }
 
-/// 正在运行的 otter 本地 SOCKS 端口(供 mihomo 配置注入)
-pub fn socks_of(state: &AppState) -> Option<u16> {
-    let mut o = state.otter.lock().ok()?;
-    let port = o.socks_port;
-    if let Some(ch) = o.child.as_mut() {
-        if matches!(ch.try_wait(), Ok(None)) && port != 0 {
-            return Some(port);
-        }
+/// 出站名:mihomo 里显示的名字,重名会冲突,所以带序号
+fn node_name(i: usize) -> String {
+    if i == 0 {
+        "Otter".to_string()
+    } else {
+        format!("Otter {}", i + 1)
     }
-    None
+}
+
+/// 清掉已经退出的实例
+fn reap(o: &mut OtterRuntime) {
+    o.instances.retain_mut(|it| matches!(it.child.try_wait(), Ok(None)));
+}
+
+/// 运行中的 otter 本地 SOCKS 出站(名称, 端口),供 mihomo 配置注入
+pub fn socks_list(state: &AppState) -> Vec<(String, u16)> {
+    let mut o = state.otter.lock().unwrap();
+    reap(&mut o);
+    o.instances
+        .iter()
+        .filter(|it| it.port != 0)
+        .map(|it| (it.name.clone(), it.port))
+        .collect()
 }
 
 pub fn status_of(state: &AppState) -> OtterStatus {
-    let running = socks_of(state).is_some();
-    let o = state.otter.lock().unwrap();
+    let mut o = state.otter.lock().unwrap();
+    reap(&mut o);
+    let now = Instant::now();
+    let nodes: Vec<OtterNodeStatus> = o
+        .instances
+        .iter()
+        .map(|it| OtterNodeStatus {
+            name: it.name.clone(),
+            port: it.port,
+            uptime_secs: now.saturating_duration_since(it.started).as_secs(),
+        })
+        .collect();
+    let running = !nodes.is_empty();
     OtterStatus {
         running,
-        pid: if running { o.pid } else { None },
-        socks_port: o.socks_port,
-        uptime_secs: if running { o.started.map(|i| i.elapsed().as_secs()).unwrap_or(0) } else { 0 },
-        link: o.link.clone(),
+        count: nodes.len(),
+        socks_port: nodes.first().map(|n| n.port).unwrap_or(0),
+        uptime_secs: nodes.first().map(|n| n.uptime_secs).unwrap_or(0),
+        link: o.instances.first().map(|i| i.link.clone()).unwrap_or_default(),
         exe: exe_path(state).map(|p| p.display().to_string()),
         error: o.error.clone(),
+        nodes,
     }
 }
 
@@ -108,34 +136,26 @@ fn spawn_pipe(app: AppHandle, pipe: impl std::io::Read + Send + 'static) {
     });
 }
 
-/// 启动二级内核:import(写 client.toml,指定本地 SOCKS 端口) + run
-pub fn start(app: &AppHandle, state: &AppState, link: &str) -> Result<OtterStatus, String> {
-    let link = link.trim();
-    if link.is_empty() {
-        return Err("请先填入 otter 节点链接(otter://… 或 invitation.json 的内容)".into());
-    }
-    if socks_of(state).is_some() {
-        return Ok(status_of(state));
-    }
-    let exe = exe_path(state).ok_or_else(|| {
-        format!(
-            "未找到 {EXE_NAME}。OTTO 不重写 otter 协议,需要官方 otter 客户端作为二级内核:\n\
-             把它放到 {}\n(或与 OTTO.exe 同目录、或设置环境变量 OTTO_OTTER_EXE 指向它)",
-            state.dir.join("otter").display()
-        )
-    })?;
-    let dir = state.dir.join("otter");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
-    let socks = crate::core::pick_port(BASE_SOCKS_PORT, 200);
+/// 一个链接 = import(写 client-N.toml,指定本地 SOCKS 端口) + run
+fn start_one(
+    app: &AppHandle,
+    exe: &Path,
+    dir: &Path,
+    link: &str,
+    name: &str,
+    idx: usize,
+) -> Result<OtterInstance, String> {
+    let socks = crate::core::pick_port(BASE_SOCKS_PORT, 400);
+    let file = format!("client-{}.toml", idx + 1);
 
-    let out = cmd(&exe)
+    let out = cmd(exe)
         .arg("import")
         .arg(link)
         .arg("-o")
-        .arg("client.toml")
+        .arg(&file)
         .arg("--socks")
         .arg(format!("127.0.0.1:{socks}"))
-        .current_dir(&dir)
+        .current_dir(dir)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("调用 otter-client import 失败: {e}"))?;
@@ -145,16 +165,14 @@ pub fn start(app: &AppHandle, state: &AppState, link: &str) -> Result<OtterStatu
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        let msg = format!("otter 链接解析失败:{}", last_line(&text));
-        state.push_log("error", msg.clone());
-        return Err(msg);
+        return Err(format!("{name} 链接解析失败:{}", last_line(&text)));
     }
 
-    let mut child = cmd(&exe)
+    let mut child = cmd(exe)
         .arg("run")
         .arg("-c")
-        .arg("client.toml")
-        .current_dir(&dir)
+        .arg(&file)
+        .current_dir(dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null())
@@ -169,52 +187,112 @@ pub fn start(app: &AppHandle, state: &AppState, link: &str) -> Result<OtterStatu
     }
 
     let deadline = Instant::now() + Duration::from_secs(12);
-    let mut ready = false;
-    while Instant::now() < deadline {
-        if let Ok(Some(code)) = child.try_wait() {
-            let msg = format!("otter-client 启动后立即退出(退出码 {code:?}),请查看日志页");
-            state.push_log("error", msg.clone());
-            return Err(msg);
+    loop {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{name} 未能在 12 秒内监听 127.0.0.1:{socks},请查看日志页"));
+        }
+        match child.try_wait() {
+            Ok(Some(code)) => {
+                return Err(format!("{name} 启动后立即退出(退出码 {code:?}),请查看日志页"));
+            }
+            Ok(None) => {}
+            Err(e) => return Err(format!("{name} 状态读取失败: {e}")),
         }
         if socks_alive(socks) {
-            ready = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    if !ready {
-        let _ = child.kill();
-        let msg = format!("otter-client 未能在 12 秒内监听 127.0.0.1:{socks},请查看日志页");
-        state.push_log("error", msg.clone());
-        return Err(msg);
+
+    Ok(OtterInstance {
+        name: name.to_string(),
+        link: link.to_string(),
+        port: socks,
+        pid,
+        child,
+        started: Instant::now(),
+    })
+}
+
+fn stop_inner(state: &AppState) {
+    let mut o = state.otter.lock().unwrap();
+    let instances = std::mem::take(&mut o.instances);
+    for mut it in instances {
+        let _ = it.child.kill();
+        let _ = it.child.wait();
+    }
+    o.links.clear();
+}
+
+/// 启动(或重启)所有 otter 节点;部分失败时返回成功的那部分
+pub fn start_all(app: &AppHandle, state: &AppState, links: &[String]) -> Result<OtterStatus, String> {
+    let mut want: Vec<String> = Vec::new();
+    for l in links {
+        let l = l.trim();
+        if !l.is_empty() && !want.iter().any(|x| x == l) {
+            want.push(l.to_string());
+        }
+    }
+
+    stop_inner(state);
+    if want.is_empty() {
+        {
+            let mut o = state.otter.lock().unwrap();
+            o.error = None;
+        }
+        let st = status_of(state);
+        let _ = app.emit("otter://status", st.clone());
+        return Ok(st);
+    }
+
+    let exe = exe_path(state).ok_or_else(|| {
+        format!(
+            "未找到 {EXE_NAME}。OTTO 不重写 otter 协议,需要官方 otter 客户端作为二级内核:\n\
+             把它放到 {}\n(或与 OTTO.exe 同目录、或设置环境变量 OTTO_OTTER_EXE 指向它)",
+            state.dir.join("otter").display()
+        )
+    })?;
+    let dir = state.dir.join("otter");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
+
+    let mut errors: Vec<String> = Vec::new();
+    for (i, link) in want.iter().enumerate() {
+        let name = node_name(i);
+        match start_one(app, &exe, &dir, link, &name, i) {
+            Ok(inst) => {
+                state.push_log(
+                    "info",
+                    format!("{name} 已启动 pid={} 本地 SOCKS 127.0.0.1:{}", inst.pid, inst.port),
+                );
+                state.otter.lock().unwrap().instances.push(inst);
+            }
+            Err(e) => {
+                state.push_log("error", e.clone());
+                errors.push(e);
+            }
+        }
     }
 
     {
         let mut o = state.otter.lock().unwrap();
-        o.child = Some(child);
-        o.pid = Some(pid);
-        o.socks_port = socks;
-        o.error = None;
-        o.started = Some(Instant::now());
-        o.link = link.to_string();
+        o.links = want.clone();
+        o.error = if errors.is_empty() { None } else { Some(errors.join("; ")) };
     }
-    state.push_log("info", format!("Otter 已启动 pid={pid} 本地 SOCKS 127.0.0.1:{socks}"));
-    let _ = app.emit("otter://status", status_of(state));
-    Ok(status_of(state))
+
+    let st = status_of(state);
+    let _ = app.emit("otter://status", st.clone());
+    if !st.running {
+        return Err(errors.first().cloned().unwrap_or_else(|| "otter 启动失败".into()));
+    }
+    Ok(st)
 }
 
 pub fn stop(app: &AppHandle, state: &AppState) -> OtterStatus {
-    {
-        let mut o = state.otter.lock().unwrap();
-        if let Some(mut ch) = o.child.take() {
-            let _ = ch.kill();
-            let _ = ch.wait();
-        }
-        o.pid = None;
-        o.started = None;
-        o.socks_port = 0;
-    }
+    stop_inner(state);
     state.push_log("info", "Otter 已停止");
-    let _ = app.emit("otter://status", status_of(state));
-    status_of(state)
+    let st = status_of(state);
+    let _ = app.emit("otter://status", st.clone());
+    st
 }

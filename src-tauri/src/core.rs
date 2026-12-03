@@ -78,11 +78,12 @@ pub fn start(app: &AppHandle, state: &AppState) -> Result<CoreStatus, String> {
 
 /// reset_restarts=false 时保留看门狗的自动重启计数
 pub fn start_inner(app: &AppHandle, state: &AppState, reset_restarts: bool) -> Result<CoreStatus, String> {
-    {
+    let already = {
         let rt = state.runtime.lock().unwrap();
-        if rt.child.is_some() {
-            return Ok(status_of(state));
-        }
+        rt.child.is_some()
+    };
+    if already {
+        return Ok(status_of(state));
     }
     let exe = core_path(state).ok_or_else(|| {
         format!(
@@ -106,8 +107,8 @@ pub fn start_inner(app: &AppHandle, state: &AppState, reset_restarts: bool) -> R
     }
     let nodes = state.active_nodes();
     let cfg = state.work.join("config.yaml");
-    let otter_socks = crate::otter::socks_of(state);
-    std::fs::write(&cfg, crate::proxy::build_config(&eff, &nodes, otter_socks))
+    let otter = crate::otter::socks_list(state);
+    std::fs::write(&cfg, crate::proxy::build_config(&eff, &nodes, &otter))
         .map_err(|e| format!("写入配置失败: {e}"))?;
     if let Err(e) = validate_config(&exe, &state.work, &cfg) {
         state.push_log("error", e.clone());
@@ -192,17 +193,19 @@ fn spawn_pipe<R: std::io::Read + Send + 'static>(app: AppHandle, pipe: R) {
 }
 
 pub fn stop(state: &AppState) -> CoreStatus {
-    let mut rt = state.runtime.lock().unwrap();
-    rt.stop_requested = true;
-    if let Some(mut child) = rt.child.take() {
-        let _ = child.kill();
-        let _ = child.wait();
+    {
+        let mut rt = state.runtime.lock().unwrap();
+        rt.stop_requested = true;
+        if let Some(mut child) = rt.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        rt.pid = None;
+        rt.started = None;
+        rt.up_speed = 0;
+        rt.down_speed = 0;
+        rt.version = None;
     }
-    rt.pid = None;
-    rt.started = None;
-    rt.up_speed = 0;
-    rt.down_speed = 0;
-    rt.version = None;
     status_of(state)
 }
 

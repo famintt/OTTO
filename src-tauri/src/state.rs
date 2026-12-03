@@ -49,19 +49,27 @@ impl Default for Runtime {
     }
 }
 
-/// otter 二级内核(官方 otter-client.exe 子进程)
-pub struct OtterRuntime {
-    pub child: Option<std::process::Child>,
-    pub pid: Option<u32>,
-    pub socks_port: u16,
-    pub error: Option<String>,
-    pub started: Option<Instant>,
+/// 单个 otter 二级内核实例(一条 otter:// 链接 = 一个进程 = 一个本地 SOCKS 端口)
+pub struct OtterInstance {
+    pub name: String,
     pub link: String,
+    pub port: u16,
+    pub pid: u32,
+    pub child: std::process::Child,
+    pub started: Instant,
+}
+
+/// otter 二级内核(官方 otter-client.exe 子进程,可以多个)
+pub struct OtterRuntime {
+    pub instances: Vec<OtterInstance>,
+    /// 本次启动使用的链接(供 UI 回显)
+    pub links: Vec<String>,
+    pub error: Option<String>,
 }
 
 impl Default for OtterRuntime {
     fn default() -> Self {
-        Self { child: None, pid: None, socks_port: 0, error: None, started: None, link: String::new() }
+        Self { instances: Vec::new(), links: Vec::new(), error: None }
     }
 }
 
@@ -141,6 +149,22 @@ impl AppState {
         let active = self.settings().active_profile;
         let list = self.profiles.lock().unwrap();
         list.iter().find(|p| p.id == active).map(|p| p.nodes.clone()).unwrap_or_default()
+    }
+
+    /// 当前应该运行的 otter 链接:订阅里夹带的优先(订阅是配置的唯一来源),
+    /// 当前配置没有 otter 节点时才用设置页手填的链接。
+    pub fn active_otter_links(&self) -> Vec<String> {
+        if let Some(p) = self.active_profile() {
+            if !p.otter_links.is_empty() {
+                return p.otter_links;
+            }
+        }
+        let manual = self.settings().otter_link.trim().to_string();
+        if manual.is_empty() {
+            Vec::new()
+        } else {
+            vec![manual]
+        }
     }
 
     pub fn active_profile(&self) -> Option<Profile> {

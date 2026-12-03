@@ -42,21 +42,42 @@ impl Default for Settings {
 }
 
 /// otter 二级内核状态(官方 otter-client.exe 桥接到本地 SOCKS5)
+///
+/// 一条 otter:// 链接 = 一个 otter-client 进程 = 一个本地 SOCKS 端口,
+/// 所以订阅里有多条 otter 节点时会有多个实例。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OtterStatus {
     pub running: bool,
-    pub pid: Option<u32>,
+    pub count: usize,
     pub socks_port: u16,
     pub uptime_secs: u64,
     pub link: String,
     pub exe: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub nodes: Vec<OtterNodeStatus>,
 }
 
 impl Default for OtterStatus {
     fn default() -> Self {
-        Self { running: false, pid: None, socks_port: 0, uptime_secs: 0, link: String::new(), exe: None, error: None }
+        Self {
+            running: false,
+            count: 0,
+            socks_port: 0,
+            uptime_secs: 0,
+            link: String::new(),
+            exe: None,
+            error: None,
+            nodes: Vec::new(),
+        }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OtterNodeStatus {
+    pub name: String,
+    pub port: u16,
+    pub uptime_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +127,9 @@ pub struct Profile {
     /// 该配置包含的节点链接(tuic/snell/anytls/vless/trojan ...)
     #[serde(default)]
     pub nodes: Vec<String>,
+    /// 该订阅里夹带的 otter:// 链接(交给 otter-client 二级内核)
+    #[serde(default)]
+    pub otter_links: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

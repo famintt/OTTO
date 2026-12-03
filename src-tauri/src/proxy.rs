@@ -314,6 +314,20 @@ fn parse_trojan(p: &Parts) -> Result<Node, String> {
     Ok(Node { name: name_of(p, "Trojan 节点"), body: m })
 }
 
+pub fn b64_encode(data: &[u8]) -> String {
+    const STD: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(STD[(n >> 18) as usize & 63] as char);
+        out.push(STD[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { STD[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { STD[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     const STD: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     const URL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -402,6 +416,14 @@ pub fn supported_uris(body: &str) -> Vec<String> {
         .collect()
 }
 
+/// 订阅正文 → 夹带的 otter:// 链接(mihomo 不认识,交给 otter-client 二级内核)
+pub fn otter_uris(body: &str) -> Vec<String> {
+    extract_uris(body)
+        .into_iter()
+        .filter(|u| u.to_ascii_lowercase().starts_with("otter://"))
+        .collect()
+}
+
 /// 同一订阅里重名节点加序号,避免 mihomo 报错
 pub fn dedupe(nodes: &mut [Node]) {
     let mut seen: Vec<String> = Vec::new();
@@ -419,9 +441,9 @@ pub fn dedupe(nodes: &mut [Node]) {
 
 /// 生成完整 config.yaml
 ///
-/// `otter_socks` 为 Some(port) 时,追加一条指向本地 otter-client 的 socks5 出站,
+/// `otter` 里每项 (名称, 本地端口) 追加一条指向 otter-client 的 socks5 出站,
 /// 让 otter 节点与常规协议共用同一套分组/规则。
-pub fn build_config(settings: &Settings, nodes: &[Node], otter_socks: Option<u16>) -> String {
+pub fn build_config(settings: &Settings, nodes: &[Node], otter: &[(String, u16)]) -> String {
     let mut root = Mapping::new();
     let put = |m: &mut Mapping, k: &str, v: Value| {
         m.insert(s(k), v);
@@ -484,14 +506,14 @@ pub fn build_config(settings: &Settings, nodes: &[Node], otter_socks: Option<u16
         names.push(s(&n.name));
         proxies.push(Value::Mapping(body));
     }
-    if let Some(port) = otter_socks {
+    for (name, port) in otter {
         let mut ot = Mapping::new();
-        ot.insert(s("name"), s("Otter"));
+        ot.insert(s("name"), s(name));
         ot.insert(s("type"), s("socks5"));
         ot.insert(s("server"), s("127.0.0.1"));
-        ot.insert(s("port"), Value::Number(port.into()));
+        ot.insert(s("port"), Value::Number((*port).into()));
         ot.insert(s("udp"), Value::Bool(true));
-        names.push(s("Otter"));
+        names.push(s(name));
         proxies.push(Value::Mapping(ot));
     }
     put(&mut root, "proxies", Value::Sequence(proxies));
@@ -552,6 +574,17 @@ mod tests {
 
     fn body_json(n: &Node) -> serde_json::Value {
         serde_json::to_value(&n.body).unwrap()
+    }
+
+    #[test]
+    fn extract_otter_links() {
+        let base = [VLESS, TUIC, "otter://AAAA?x=1#n1", ANYTLS].join("\n");
+        let enc = crate::proxy::b64_encode(base.as_bytes());
+        let body = format!("{enc}\n");
+        assert_eq!(otter_uris(&body), vec!["otter://AAAA?x=1#n1".to_string()]);
+        assert_eq!(supported_uris(&body).len(), 3);
+        // 明文订阅同样能识别
+        assert_eq!(otter_uris("otter://a\notter://b\n").len(), 2);
     }
 
     #[test]
@@ -618,20 +651,31 @@ mod tests {
         let mut nodes = vec![node(VLESS), node(TUIC), node(SNELL), node(ANYTLS)];
         dedupe(&mut nodes);
         let settings = Settings { ctl_secret: "testsecret".into(), ..Default::default() };
-        let text = build_config(&settings, &nodes, None);
+        let text = build_config(&settings, &nodes, &[("Otter".to_string(), 17800)]);
 
         let val: serde_yaml::Value = serde_yaml::from_str(&text).expect("生成的 YAML 必须可解析");
         let proxies = val["proxies"].as_sequence().expect("proxies 应为数组");
-        assert_eq!(proxies.len(), 4);
+        assert_eq!(proxies.len(), 5, "4 个协议节点 + 1 个 otter socks5 出站");
         let types: Vec<String> = proxies
             .iter()
             .map(|p| p["type"].as_str().unwrap_or("").to_string())
             .collect();
-        assert_eq!(types, vec!["vless", "tuic", "snell", "anytls"]);
+        assert_eq!(types, vec!["vless", "tuic", "snell", "anytls", "socks5"]);
+        // otter 出站指向本地二级内核端口
+        assert_eq!(proxies[4]["name"].as_str().unwrap(), "Otter");
+        assert_eq!(proxies[4]["server"].as_str().unwrap(), "127.0.0.1");
+        assert_eq!(proxies[4]["port"].as_u64().unwrap(), 17800);
         let groups = val["proxy-groups"].as_sequence().unwrap();
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0]["name"].as_str().unwrap(), "自动选择");
         assert_eq!(groups[1]["name"].as_str().unwrap(), "节点选择");
+        let sel: Vec<String> = groups[1]["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert!(sel.contains(&"Otter".to_string()), "Otter 应进「节点选择」组: {sel:?}");
         assert_eq!(val["external-controller"].as_str().unwrap(), "127.0.0.1:9090");
         assert_eq!(val["mixed-port"].as_u64().unwrap(), 7890);
 

@@ -29,7 +29,7 @@ export default function Settings() {
       setOtter(st);
       if (s) { const next = { ...s, otter_link: link.trim() }; setS(next); }
     } catch (e) {
-      setOtter((prev) => ({ ...(prev ?? { running: false, pid: null, socks_port: 0, uptime_secs: 0, link, exe: null, error: null }), running: false, error: String(e) }));
+      setOtter((prev) => ({ ...(prev ?? { running: false, count: 0, socks_port: 0, uptime_secs: 0, link, exe: null, error: null, nodes: [] }), running: false, error: String(e) }));
     } finally { setBusy(false); }
   };
 
@@ -83,20 +83,38 @@ export default function Settings() {
 
       <Card>
         <div className="card-head"><span className="card-title">Otter 协议</span>
-          <span className="tag">{otter?.running ? "运行中" : "未运行"}</span></div>
+          <span className="tag">{otter?.running ? `运行中 · ${otter.count} 节点` : "未运行"}</span></div>
         <div className="list">
           <div className="row" style={{ alignItems: "flex-start" }}>
             <div className="grow">
               <div className="name">otter 节点链接</div>
-              <div className="meta">粘贴 otter:// 链接或 invitation.json 内容。OTTO 不重写 otter 协议,而是托管官方 otter-client.exe 作二级内核,把它的本地 SOCKS5 并入一条「Otter」出站,可与其它协议共用分组与规则。</div>
+              <div className="meta">
+                订阅里夹带的 otter:// 链接会在导入 / 启用配置时自动识别并拉起二级内核。当前配置不含 otter 节点时,才使用这里手填的链接。
+                OTTO 不重写 otter 协议,而是托管官方 otter-client.exe,把它的本地 SOCKS5 并入一条「Otter」出站,与其它协议共用分组与规则。
+              </div>
               <textarea className="input" value={link} onChange={(e) => setLink(e.target.value)}
-                placeholder="otter://…"
+                placeholder="otter://…(可留空,用订阅里的)"
                 style={{ width: "100%", height: 76, marginTop: 8, fontFamily: "inherit", resize: "vertical" }} />
             </div>
           </div>
+          {(otter?.nodes ?? []).map((n) => (
+            <div className="row" key={n.name}>
+              <div className="grow">
+                <div className="name">{n.name}</div>
+                <div className="meta">本地 SOCKS 127.0.0.1:{n.port} · 已运行 {n.uptime_secs}s</div>
+              </div>
+            </div>
+          ))}
+          {!otter?.running ? (
+            <div className="row">
+              <div className="grow">
+                <div className="name">二级内核未运行</div>
+                <div className="meta">导入含 otter 节点的订阅后会自动启动</div>
+              </div>
+            </div>
+          ) : null}
           <div className="row">
             <div className="grow">
-              <div className="name">{otter?.running ? `本地 SOCKS 127.0.0.1:${otter.socks_port}` : "二级内核未运行"}</div>
               <div className="meta" style={{ wordBreak: "break-all" }}>{otter?.exe ?? "未找到 otter-client.exe"}</div>
             </div>
             {otter?.running
@@ -117,7 +135,7 @@ export default function Settings() {
             <div className="meta" style={{ wordBreak: "break-all" }}>{info?.work_dir || "—"}</div></div></div>
           <div className="row"><div className="grow"><div className="name">OTTO 版本</div>
             <div className="meta">Rust + Tauri 2 · 前端 React 18</div></div>
-            <span className="tag">v{info?.version ?? "1.1.0"}</span></div>
+            <span className="tag">v{info?.version ?? "1.2.0"}</span></div>
         </div>
       </Card>
 

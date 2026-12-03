@@ -20,14 +20,17 @@ export interface Settings {
   otter_link: string;
 }
 
+export interface OtterNodeStatus { name: string; port: number; uptime_secs: number; }
+
 export interface OtterStatus {
   running: boolean;
-  pid: number | null;
+  count: number;
   socks_port: number;
   uptime_secs: number;
   link: string;
   exe: string | null;
   error: string | null;
+  nodes: OtterNodeStatus[];
 }
 
 export interface CoreStatus {
@@ -65,6 +68,7 @@ export interface Profile {
   node_count: number;
   updated_at: number;
   nodes?: string[];
+  otter_links?: string[];
 }
 
 export interface LogLine { ts: number; level: string; msg: string; }
@@ -79,7 +83,7 @@ export const defaultSettings: Settings = {
 const fallback = {
   core_status: { running: false, pid: null, version: null, uptime_secs: 0, ctl_port: 9091, error: null } as CoreStatus,
   snapshot: { up_speed: 0, down_speed: 0, up_total: 0, down_total: 0, conn_count: 0, mem_bytes: 0, started_at: 0 } as Snapshot,
-  otter_status: { running: false, pid: null, socks_port: 0, uptime_secs: 0, link: "", exe: null, error: null } as OtterStatus,
+  otter_status: { running: false, count: 0, socks_port: 0, uptime_secs: 0, link: "", exe: null, error: null, nodes: [] } as OtterStatus,
 };
 
 async function call<T>(cmd: string, args?: Record<string, unknown>, fb?: T): Promise<T> {
@@ -113,7 +117,7 @@ export const api = {
   sysProxy: (on: boolean) => call<void>("sysproxy_set", { on }),
   lanIp: () => call<string>("lan_ip", undefined, "127.0.0.1"),
   appInfo: () => call<{ version: string; work_dir: string; core: string | null; core_version: string | null }>(
-    "app_info", undefined, { version: "1.1.0", work_dir: "", core: null, core_version: null },
+    "app_info", undefined, { version: "1.2.0", work_dir: "", core: null, core_version: null },
   ),
   corePathInfo: () => call<string | null>("core_path_info", undefined, null),
   otterStatus: () => call<OtterStatus>("otter_status", undefined, fallback.otter_status),

@@ -28,19 +28,20 @@ fn otter_exe(state: State<AppState>) -> Option<String> {
     otter::exe_path(&state).map(|p| p.display().to_string())
 }
 
-/// 启动 otter 二级内核;成功与失败都会把链接存进设置
+/// 启动 otter 二级内核(手填链接优先,否则用当前配置里夹带的 otter 节点)
 #[tauri::command]
 fn otter_start(app: AppHandle, state: State<AppState>, link: Option<String>) -> Result<OtterStatus, String> {
-    let link = match link {
-        Some(l) => l,
-        None => state.settings().otter_link,
-    };
-    {
+    if let Some(l) = link {
         let mut cur = state.settings.lock().unwrap();
-        cur.otter_link = link.trim().to_string();
+        cur.otter_link = l.trim().to_string();
+        drop(cur);
+        state.save_settings();
     }
-    state.save_settings();
-    let st = otter::start(&app, &state, &link)?;
+    let links = state.active_otter_links();
+    if links.is_empty() {
+        return Err("请先填入 otter 节点链接(otter://…),或导入含 otter 节点的订阅".into());
+    }
+    let st = otter::start_all(&app, &state, &links)?;
     // 内核在跑:重载配置,让 Otter 节点立刻出现在分组里
     if core::status_of(&state).running {
         reload_core(&app, &state);
@@ -50,11 +51,39 @@ fn otter_start(app: AppHandle, state: State<AppState>, link: Option<String>) -> 
 
 #[tauri::command]
 fn otter_stop(app: AppHandle, state: State<AppState>) -> OtterStatus {
+    // 手动停止同时清掉手填链接,否则下次激活配置又会被拉起来
+    {
+        let mut cur = state.settings.lock().unwrap();
+        cur.otter_link.clear();
+    }
+    state.save_settings();
     let st = otter::stop(&app, &state);
     if core::status_of(&state).running {
         reload_core(&app, &state);
     }
     st
+}
+
+/// 让 otter 实例与「当前配置/手填链接」保持一致
+fn apply_otter(app: &AppHandle, state: &AppState) {
+    let links = state.active_otter_links();
+    if links.is_empty() {
+        if otter::status_of(state).running {
+            otter::stop(app, state);
+        }
+        return;
+    }
+    if otter::exe_path(state).is_none() {
+        state.push_log("warning", "未找到 otter-client.exe,otter 节点不可用");
+        return;
+    }
+    match otter::start_all(app, state, &links) {
+        Ok(s) => state.push_log(
+            "info",
+            format!("Otter 已就绪:{} 个节点(本地 SOCKS {})", s.count, s.socks_port),
+        ),
+        Err(e) => state.push_log("warning", format!("Otter 启动失败: {e}")),
+    }
 }
 
 #[tauri::command]
@@ -226,22 +255,31 @@ async fn profile_add(
         return Err("链接为空".into());
     }
     let lower = link.to_ascii_lowercase();
-    let (kind, name, url, nodes) = if lower.starts_with("http://") || lower.starts_with("https://") {
-        let body = fetch_subscription(&link).await?;
-        let uris = proxy::supported_uris(&body);
-        if uris.is_empty() {
-            return Err("订阅里没有可识别的节点(tuic/snell/anytls/vless/trojan)".into());
-        }
-        let host = link.split('/').nth(2).unwrap_or("订阅").to_string();
-        let name = format!("{} · {} 节点", host, uris.len());
-        ("remote".to_string(), name, Some(link.clone()), uris)
-    } else if lower.contains("://") {
-        let node = proxy::parse_uri(&link)?;
-        let name = node.name.clone();
-        ("local".to_string(), name, None, vec![link.clone()])
-    } else {
-        return Err("无法识别:需要 http(s) 订阅链接,或 tuic/snell/anytls/vless/trojan 节点链接".into());
-    };
+    let (kind, name, url, nodes, otter_links) =
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            let body = fetch_subscription(&link).await?;
+            let uris = proxy::supported_uris(&body);
+            let otter_links = proxy::otter_uris(&body);
+            if uris.is_empty() && otter_links.is_empty() {
+                return Err("订阅里没有可识别的节点(tuic/snell/anytls/vless/trojan、otter)".into());
+            }
+            let host = link.split('/').nth(2).unwrap_or("订阅").to_string();
+            let mut name = format!("{} · {} 节点", host, uris.len());
+            if !otter_links.is_empty() {
+                name.push_str(&format!(" + {} otter", otter_links.len()));
+            }
+            ("remote".to_string(), name, Some(link.clone()), uris, otter_links)
+        } else if lower.starts_with("otter://") {
+            ("local".to_string(), "Otter 节点".to_string(), None, Vec::new(), vec![link.clone()])
+        } else if lower.contains("://") {
+            let node = proxy::parse_uri(&link)?;
+            let name = node.name.clone();
+            ("local".to_string(), name, None, vec![link.clone()], Vec::new())
+        } else {
+            return Err(
+                "无法识别:需要 http(s) 订阅链接,或 tuic/snell/anytls/vless/trojan/otter 节点链接".into(),
+            );
+        };
 
     let profile = Profile {
         id: chrono::Utc::now().timestamp_millis(),
@@ -251,6 +289,7 @@ async fn profile_add(
         node_count: nodes.len() as u32,
         updated_at: chrono::Utc::now().timestamp(),
         nodes,
+        otter_links,
     };
     {
         let mut list = state.profiles.lock().unwrap();
@@ -263,6 +302,8 @@ async fn profile_add(
         s.active_profile = profile.id;
     }
     state.save_settings();
+    // 订阅里夹带 otter 节点时,先把二级内核拉起来,内核才能把它编进分组
+    apply_otter(&app, &state);
     reload_core(&app, &state);
     Ok(profile)
 }
@@ -287,14 +328,20 @@ async fn profile_refresh(
     };
     let body = fetch_subscription(&url).await?;
     let uris = proxy::supported_uris(&body);
-    if uris.is_empty() {
+    let otter_links = proxy::otter_uris(&body);
+    if uris.is_empty() && otter_links.is_empty() {
         return Err("订阅里没有可识别的节点".into());
     }
     let mut updated = existing.clone();
     let host = url.split('/').nth(2).unwrap_or("订阅").to_string();
-    updated.name = format!("{} · {} 节点", host, uris.len());
+    let mut name = format!("{} · {} 节点", host, uris.len());
+    if !otter_links.is_empty() {
+        name.push_str(&format!(" + {} otter", otter_links.len()));
+    }
+    updated.name = name;
     updated.node_count = uris.len() as u32;
     updated.nodes = uris;
+    updated.otter_links = otter_links;
     updated.updated_at = chrono::Utc::now().timestamp();
     {
         let mut list = state.profiles.lock().unwrap();
@@ -303,6 +350,9 @@ async fn profile_refresh(
         }
     }
     state.save_profiles();
+    if state.settings().active_profile == id {
+        apply_otter(&app, &state);
+    }
     reload_core(&app, &state);
     Ok(updated)
 }
@@ -318,6 +368,7 @@ fn profile_activate(app: AppHandle, state: State<AppState>, id: i64) -> Result<(
     state.settings.lock().unwrap().active_profile = id;
     state.save_settings();
     state.push_log("info", format!("已切换配置 #{id}"));
+    apply_otter(&app, &state);
     reload_core(&app, &state);
     Ok(())
 }
@@ -339,6 +390,7 @@ fn profile_delete(app: AppHandle, state: State<AppState>, id: i64) -> Result<(),
     }
     if clear {
         state.save_settings();
+        apply_otter(&app, &state);
         reload_core(&app, &state);
     }
     Ok(())
@@ -347,7 +399,7 @@ fn profile_delete(app: AppHandle, state: State<AppState>, id: i64) -> Result<(),
 /// 当前配置解析出的节点(内核未运行时也能展示)
 #[tauri::command]
 fn nodes_list(state: State<AppState>) -> Vec<ProxyNode> {
-    state
+    let mut out: Vec<ProxyNode> = state
         .active_nodes()
         .iter()
         .map(|n| ProxyNode {
@@ -357,7 +409,18 @@ fn nodes_list(state: State<AppState>) -> Vec<ProxyNode> {
             delay: None,
             selected: false,
         })
-        .collect()
+        .collect();
+    // otter 走二级内核桥接,mihomo 没起来时也要能在节点页看到
+    for (name, _port) in otter::socks_list(&state) {
+        out.push(ProxyNode {
+            name,
+            kind: "Socks5".to_string(),
+            group: "节点选择".to_string(),
+            delay: None,
+            selected: false,
+        });
+    }
+    out
 }
 
 #[tauri::command]
@@ -559,15 +622,18 @@ fn main() {
             // 看门狗:内核退出自动重启
             core::spawn_watchdog(app.handle().clone());
 
-            // 上次用过 otter:开机后自动把二级内核拉起来(失败只记日志)
-            let otter_link = app.state::<AppState>().settings().otter_link;
-            if !otter_link.trim().is_empty() {
+            // 手填链接或当前配置里夹带 otter 节点:开机后自动把二级内核拉起来
+            let otter_links = app.state::<AppState>().active_otter_links();
+            if !otter_links.is_empty() {
                 let h = app.handle().clone();
                 std::thread::spawn(move || {
                     let st = h.state::<AppState>();
                     if otter::exe_path(&st).is_some() {
-                        match otter::start(&h, &st, &otter_link) {
-                            Ok(s) => st.push_log("info", format!("Otter 已自动启动(SOCKS {})", s.socks_port)),
+                        match otter::start_all(&h, &st, &otter_links) {
+                            Ok(s) => st.push_log(
+                                "info",
+                                format!("Otter 已自动启动:{} 个节点(本地 SOCKS {})", s.count, s.socks_port),
+                            ),
                             Err(e) => st.push_log("warning", format!("Otter 自动启动失败: {e}")),
                         }
                     } else {
