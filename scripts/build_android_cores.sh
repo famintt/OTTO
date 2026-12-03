@@ -59,8 +59,12 @@ if ! command -v cargo-ndk >/dev/null 2>&1; then
 fi
 export ANDROID_NDK_HOME="$ANDROID_NDK_HOME"
 cargo ndk -t x86_64 -t arm64-v8a -o "$OUT/otter" \
-  build --release --manifest-path "$WORK/otter/android/otter-android/Cargo.toml"
-ls -la "$OUT/otter"/*
+  build --release --manifest-path "$WORK/otter/android/otter-android/Cargo.toml" \
+  || { echo "cargo ndk 失败"; find "$OUT" -maxdepth 3 | head -40; exit 1; }
+echo "cargo-ndk 输出:"
+find "$OUT/otter" -maxdepth 2 -type f | head -20
+test -f "$OUT/otter/arm64-v8a/libotter_android.so" || {
+  echo "缺少 arm64-v8a/libotter_android.so"; find "$OUT" -maxdepth 3 | head -40; exit 1; }
 
 echo "==> 完成"
 ls -la "$OUT" "$OUT/otter/x86_64" "$OUT/otter/arm64-v8a"
