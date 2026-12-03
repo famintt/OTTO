@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "resources": {
+      "../core/mihomo.exe": "mihomo.exe",
+      "../core/otter-client.exe": "otter-client.exe"
+    }
+  }
+}
