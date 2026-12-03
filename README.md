@@ -12,9 +12,10 @@
 
 | 平台 | 资产 | 说明 |
 | --- | --- | --- |
-| Windows 10/11 x64 | `OTTO_1.3.0_x64-setup.exe` | 双击安装(当前用户安装,免管理员);需要 TUN 时以管理员身份运行 |
-| macOS 11+ (Apple Silicon) | `OTTO_1.3.0_aarch64.dmg` | 拖进「应用程序」;未做公证,首次打开请右键「打开」 |
-| macOS 11+ (Intel) | `OTTO_1.3.0_x64.dmg` | 同上 |
+| Windows 10/11 x64 | `OTTO_1.4.0_x64-setup.exe` | 双击安装(当前用户安装,免管理员);需要 TUN 时以管理员身份运行 |
+| macOS 11+ (Apple Silicon) | `OTTO_v1.4.0_aarch64.dmg` | 拖进「应用程序」;未做公证,首次打开请右键「打开」 |
+| macOS 11+ (Intel) | `OTTO_v1.4.0_x64.dmg` | 同上 |
+| Android 8.0+ arm64 | `OTTO_v1.4.0_arm64.apk` | 装好后点「启动内核」授权 VPN 即可接管全部流量;仅 arm64(真机),模拟器请自行编译 x86_64 |
 
 首次启动即自动识别自带的 mihomo 内核。macOS 版设置系统代理会弹一次管理员密码框(走 `networksetup`),备份原值可还原。
 
