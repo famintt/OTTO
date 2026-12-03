@@ -17,7 +17,7 @@ export interface Settings {
   log_level: string;
   test_url: string;
   active_profile: number;
-  otter_link: string;
+
 }
 
 export interface OtterNodeStatus { name: string; port: number; uptime_secs: number; }
@@ -77,7 +77,7 @@ export interface Connection { id: string; host: string; rule: string; chain: str
 export const defaultSettings: Settings = {
   mixed_port: 7890, ctl_port: 9090, mode: "rule", sys_proxy: false, tun: false,
   allow_lan: false, ipv6: false, autostart: false, log_level: "info", test_url: "https://www.gstatic.com/generate_204",
-  active_profile: 0, otter_link: "",
+  active_profile: 0,
 };
 
 const fallback = {
@@ -117,12 +117,10 @@ export const api = {
   sysProxy: (on: boolean) => call<void>("sysproxy_set", { on }),
   lanIp: () => call<string>("lan_ip", undefined, "127.0.0.1"),
   appInfo: () => call<{ version: string; work_dir: string; core: string | null; core_version: string | null }>(
-    "app_info", undefined, { version: "1.2.0", work_dir: "", core: null, core_version: null },
+    "app_info", undefined, { version: "1.2.1", work_dir: "", core: null, core_version: null },
   ),
   corePathInfo: () => call<string | null>("core_path_info", undefined, null),
   otterStatus: () => call<OtterStatus>("otter_status", undefined, fallback.otter_status),
-  otterStart: (link?: string) => call<OtterStatus>("otter_start", { link }),
-  otterStop: () => call<OtterStatus>("otter_stop"),
   otterExe: () => call<string | null>("otter_exe", undefined, null),
 };
 

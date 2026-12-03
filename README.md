@@ -4,11 +4,11 @@
 
 ![首页(浅色)](docs/home.png)
 
-> 版本 **1.2.0** · Windows x86_64 · 安装包内置 mihomo v1.19.34 与官方 otter-client v0.2.6,无需另装内核。
+> 版本 **1.2.1** · Windows x86_64 · 安装包内置 mihomo v1.19.34 与官方 otter-client v0.2.6,无需另装内核。
 
 ## 下载安装
 
-从 [Releases](https://github.com/famintt/OTTO/releases/latest) 下载 `OTTO_1.2.0_x64-setup.exe`,双击安装(当前用户安装,免管理员)。首次启动即自动识别自带的 mihomo 内核;
+从 [Releases](https://github.com/famintt/OTTO/releases/latest) 下载 `OTTO_1.2.1_x64-setup.exe`,双击安装(当前用户安装,免管理员)。首次启动即自动识别自带的 mihomo 内核;
 需要 TUN 虚拟网卡时,以管理员身份运行 `OTTO.exe`。
 
 ## 特性
@@ -17,7 +17,7 @@
 - **首页仪表盘**:实时上/下行速度面积图(60 秒)、系统代理与 TUN 开关、出站模式(规则/全局/直连)、活跃连接数、流量环形统计、内核内存、启动时间、网络检测
 - **代理页**:策略组 + 节点列表、协议标签(Vless / Tuic / Snell / AnyTLS)、延迟测试、一键切换(`PUT /proxies/{group}`)
 - **订阅页**:订阅 URL 或单条节点链接导入,自动 base64 解码、多协议混合订阅、本地持久化、手动更新
-- **Otter 协议桥接**:mihomo 本身不支持 otter 的私有握手,OTTO 托管官方 `otter-client.exe` 作二级内核,把它开出的本地 SOCKS5 并入「Otter」出站,与其它协议共用分组与分流规则。**订阅里夹带的 `otter://` 链接会在导入/启用配置时自动识别并拉起**(一条链接一个实例,对应 Otter / Otter 2 …),切换到不含 otter 的配置会自动停掉;「设置 → Otter 协议」里的手填框是订阅不含 otter 时的补充入口
+- **Otter 协议桥接**:mihomo 本身不支持 otter 的私有握手,OTTO 托管官方 `otter-client.exe` 作二级内核,把它开出的本地 SOCKS5 并入「Otter」出站,与其它协议共用分组与分流规则。**otter 节点完全由订阅驱动**:订阅里夹带的 `otter://` 链接会在导入/启用配置时自动识别并拉起(一条链接一个实例,对应 Otter / Otter 2 …),切换到不含 otter 的配置会自动停掉;设置页只展示二级内核状态,不再需要手工粘贴链接
 - **连接 / 规则 / 日志**:直接映射 mihomo 的 `/connections`、`/rules` 与日志流
 - **系统集成**:系统代理(HKCU Internet Settings + `InternetSetOption` 广播,原值备份可还原)、开机自启(注册表 Run)、托盘图标与菜单、关闭窗口收进托盘、TUN 虚拟网卡
 - **主题**:浅色 / 深色两套设计变量,即时切换并持久化
@@ -30,7 +30,7 @@
 | TUIC | `tuic://` | uuid、password、congestion_control、alpn、udp_relay_mode、sni、allow_insecure |
 | Snell | `snell://` | psk、version(2/3/4)、obfs-opts(http/tls) |
 | AnyTLS | `anytls://` | password、sni、alpn、insecure、client-fingerprint |
-| Otter | `otter://` | 订阅里夹带即自动识别(可多条);设置页可手填补充。走 `otter-client.exe` 二级内核 → 本地 SOCKS5 → mihomo socks5 出站 |
+| Otter | `otter://` | 订阅里夹带即自动识别(可多条)。走 `otter-client.exe` 二级内核 → 本地 SOCKS5 → mihomo socks5 出站 |
 
 订阅里其它协议(ss / vmess / trojan / hysteria2 …)会被自动跳过,不会污染节点列表。
 
@@ -99,7 +99,7 @@ pnpm tauri build         # 产出 NSIS 安装包
 
 ## 已知限制
 
-- **Otter 节点需要二级内核**:otter 是私有协议,mihomo 不直接支持。OTTO 靠安装包内的 `otter-client.exe` 桥接;若该文件缺失,`otter_start` 会返回「未找到 otter-client.exe」并在日志提示。otter 链接优先从当前配置的订阅里读取,订阅没有时才用手填链接;每条链接一个进程,本地 SOCKS 端口从 17800 起自动顺延(最多顺延 400 个)。
+- **Otter 节点需要二级内核**:otter 是私有协议,mihomo 不直接支持。OTTO 靠安装包内的 `otter-client.exe` 桥接;若该文件缺失,`otter_start` 会返回「未找到 otter-client.exe」并在日志提示。otter 链接只从当前配置的订阅里读取(不再提供手填入口);每条链接一个进程,本地 SOCKS 端口从 17800 起自动顺延(最多顺延 400 个)。
 - **TUN 需要管理员权限**:非管理员启动内核时 mihomo 无法创建虚拟网卡,日志会给出可读错误。建议以管理员身份运行,或先只开系统代理。
 - 强杀进程(kill -9 / 任务管理器结束进程树失败)可能残留 mihomo 子进程;正常退出与托盘「退出」都会回收。若发现端口被占,先结束遗留的 `mihomo.exe`。
 - 仅 Windows 目标(系统代理、自启、托盘均走 Win32 实现)。

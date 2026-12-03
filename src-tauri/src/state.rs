@@ -151,20 +151,9 @@ impl AppState {
         list.iter().find(|p| p.id == active).map(|p| p.nodes.clone()).unwrap_or_default()
     }
 
-    /// 当前应该运行的 otter 链接:订阅里夹带的优先(订阅是配置的唯一来源),
-    /// 当前配置没有 otter 节点时才用设置页手填的链接。
+    /// 当前应该运行的 otter 链接:只认当前配置里夹带的 otter 节点
     pub fn active_otter_links(&self) -> Vec<String> {
-        if let Some(p) = self.active_profile() {
-            if !p.otter_links.is_empty() {
-                return p.otter_links;
-            }
-        }
-        let manual = self.settings().otter_link.trim().to_string();
-        if manual.is_empty() {
-            Vec::new()
-        } else {
-            vec![manual]
-        }
+        self.active_profile().map(|p| p.otter_links).unwrap_or_default()
     }
 
     pub fn active_profile(&self) -> Option<Profile> {

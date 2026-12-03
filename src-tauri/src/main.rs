@@ -28,43 +28,7 @@ fn otter_exe(state: State<AppState>) -> Option<String> {
     otter::exe_path(&state).map(|p| p.display().to_string())
 }
 
-/// 启动 otter 二级内核(手填链接优先,否则用当前配置里夹带的 otter 节点)
-#[tauri::command]
-fn otter_start(app: AppHandle, state: State<AppState>, link: Option<String>) -> Result<OtterStatus, String> {
-    if let Some(l) = link {
-        let mut cur = state.settings.lock().unwrap();
-        cur.otter_link = l.trim().to_string();
-        drop(cur);
-        state.save_settings();
-    }
-    let links = state.active_otter_links();
-    if links.is_empty() {
-        return Err("请先填入 otter 节点链接(otter://…),或导入含 otter 节点的订阅".into());
-    }
-    let st = otter::start_all(&app, &state, &links)?;
-    // 内核在跑:重载配置,让 Otter 节点立刻出现在分组里
-    if core::status_of(&state).running {
-        reload_core(&app, &state);
-    }
-    Ok(st)
-}
-
-#[tauri::command]
-fn otter_stop(app: AppHandle, state: State<AppState>) -> OtterStatus {
-    // 手动停止同时清掉手填链接,否则下次激活配置又会被拉起来
-    {
-        let mut cur = state.settings.lock().unwrap();
-        cur.otter_link.clear();
-    }
-    state.save_settings();
-    let st = otter::stop(&app, &state);
-    if core::status_of(&state).running {
-        reload_core(&app, &state);
-    }
-    st
-}
-
-/// 让 otter 实例与「当前配置/手填链接」保持一致
+/// 让 otter 实例与「当前配置里夹带的 otter 节点」保持一致
 fn apply_otter(app: &AppHandle, state: &AppState) {
     let links = state.active_otter_links();
     if links.is_empty() {
@@ -696,8 +660,6 @@ fn main() {
             core_version,
             core_path_info,
             otter_status,
-            otter_start,
-            otter_stop,
             otter_exe
         ])
         .build(tauri::generate_context!())
