@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'OTTO_v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Windows zip
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          zipname="${tag}-windows-x86_64.zip"
+          rm -rf stage && mkdir -p stage/OTTO/docs
+          cp OTTO.pyw "启动 OTTO.cmd" otter-client.exe README.md stage/OTTO/
+          cp docs/screenshot.png stage/OTTO/docs/
+          ( cd stage && zip -r -9 "../${zipname}" OTTO > /dev/null )
+          size=$(stat -c%s "${zipname}")
+          sha=$(sha256sum "${zipname}" | cut -d' ' -f1)
+          {
+            echo "ZIPNAME=${zipname}"
+            echo "ZIPSIZE=${size}"
+            echo "ZIPSHA=${sha}"
+          } >> "${GITHUB_ENV}"
+          echo "built ${zipname} size=${size} sha256=${sha}"
+          unzip -l "${zipname}"
+
+      - name: Render release notes
+        run: |
+          set -euo pipefail
+          sed -e "s/{{TAG}}/${GITHUB_REF_NAME}/g" \
+              -e "s/{{ZIP}}/${ZIPNAME}/g" \
+              -e "s/{{SIZE}}/${ZIPSIZE}/g" \
+              -e "s/{{SHA256}}/${ZIPSHA}/g" \
+              .github/release-body.md > release-body.md
+          head -12 release-body.md
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "${{ github.ref_name }} — Windows x86_64"
+          body_path: release-body.md
+          files: "${{ github.ref_name }}-windows-x86_64.zip"
+          draft: false
+          prerelease: false
+          make_latest: true
+          allowUpdates: true
