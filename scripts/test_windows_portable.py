@@ -154,6 +154,8 @@ class InstallerHookTests(unittest.TestCase):
                 '!include "MUI2.nsh"',
                 '!include "FileFunc.nsh"',
                 '!include "LogicLib.nsh"',
+                '!define PRODUCTNAME "OTTO"',
+                '!define UNINSTKEY "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${PRODUCTNAME}"',
                 f'!include "{hook}"',
                 'Var CmdLineInstallDir',
                 'Name "OTTO hook compilation only"',
@@ -206,6 +208,8 @@ class InstallerHookTests(unittest.TestCase):
                 '!include "MUI2.nsh"',
                 '!include "FileFunc.nsh"',
                 '!include "LogicLib.nsh"',
+                '!define PRODUCTNAME "OTTO"',
+                '!define UNINSTKEY "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${PRODUCTNAME}"',
                 f'!include "{hook}"',
                 'Var CmdLineInstallDir',
                 'Name "OTTO hook compilation only"',
@@ -228,6 +232,19 @@ class InstallerHookTests(unittest.TestCase):
                                     capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertTrue((root / "never-run-uninstall.exe").is_file())
+
+
+    def test_stop_hook_kills_install_dir_children_and_drops_stale_registration(self):
+        # 孤儿 otter-client.exe / mihomo.exe 会锁住安装目录里的 exe,
+        # 安装器就会报"无法打开要写入的文件";上次安装中断时残留的卸载登记
+        # 又会让"已安装"页的卸载必然得到"无法卸载"。
+        hooks = (Path(__file__).resolve().parent.parent / "src-tauri/windows/installer-hooks.nsh").read_text(encoding="utf-8")
+        self.assertIn("taskkill /IM otter-client.exe /F /T", hooks)
+        self.assertIn("Where-Object ExecutablePath -like '$INSTDIR", hooks)
+        self.assertIn("Invoke-CimMethod -MethodName Terminate", hooks)
+        self.assertIn('DeleteRegKey SHCTX "${UNINSTKEY}"', hooks)
+        self.assertIn("Call un.OttoStopRunningApp", hooks)
+        self.assertNotIn("taskkill /IM mihomo.exe", hooks)
 
 
 if __name__ == "__main__":

@@ -52,6 +52,17 @@ python scripts/release_tools.py sources
 
 `assemble` 再次检查生产配置、信任清单及法律/源码材料，要求唯一非空产物；已有候选目录会拒绝覆盖。目录包含包、legal/、两份清单、发布说明、候选记录和 SHA256SUMS。输出哈希用于校验最终分发完整性，不能取代上游下载信任。候选记录标为 `candidate-not-published`，不要将它改称已发布。
 
+## Windows 1.6.6（结束孤儿子进程，修掉"无法打开要写入的文件"）
+
+1.6.0–1.6.5 的安装器只会结束 OTTO.exe。应用被强制结束（安装器自己也是强杀）后，它拉起的 otter-client.exe / mihomo.exe 会变成孤儿进程继续存活，锁住安装目录里的同名可执行文件，安装器随即报「无法打开要写入的文件」；上一次安装被这样打断后目录里没有 uninstall.exe，注册表却仍写着「已安装」，于是在「已安装」页选择卸载必然得到「无法卸载」。1.6.6 同时处理这两条链路：
+
+- 停止逻辑分三轮执行：礼貌 taskkill /IM OTTO.exe /T → 强制 /IM OTTO.exe /F /T → 按名结束 OTTO 专有的 otter-client.exe，再用 powershell 的 Get-CimInstance Win32_Process | Where-Object ExecutablePath -like '$INSTDIR\*' | Invoke-CimMethod -MethodName Terminate 结束安装目录内的其余残留（mihomo.exe 名字可能与别的代理软件重名，只按路径结束，不按名强杀）。
+- 这里用 WMI/CIM 的 ExecutablePath 而不是 Get-Process 的 Path：安装器是 32 位程序，nsExec 调起的也是 32 位 PowerShell，而 32 位 PowerShell 读不到 64 位进程的 Path（返回空），首版按 Path 过滤时实际一个进程都没结束；CIM 由 WMI 服务查询，32/64 位都能读到路径，实测同目录 3 个实例全部结束。
+- 安装/卸载前置检查发现注册表记录的目录里没有 uninstall.exe 时，删除该卸载登记，安装器于是跳过「已安装」页直接就地覆盖安装，不再把用户送进「无法卸载」的死路。安装目录仍取自注册表记录，不会被改回默认路径。
+- 保留 1.6.5 的空目录兜底、%TEMP%\OTTO-install.log 诊断日志和 /D= 处理，以及 1.6.3/1.6.4 的端口唯一分配与 installerHooks 接线。
+
+构建命令不变，输出目录为 release-candidate/windows-1.6.6。
+
 ## Windows 1.6.5（安装目录兜底、强制结束与 Otter 命名）
 
 - **用户机现象**：1.6.4 覆盖安装仍报 `无法打开要写入的文件: \OTTO.exe`（`$INSTDIR` 为空，所以 `SetOutPath $INSTDIR` 没有目标），在“已安装”页选择“卸载 OTTO”仍报 `无法卸载！`。

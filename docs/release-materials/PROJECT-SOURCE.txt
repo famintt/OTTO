@@ -1,10 +1,8 @@
 OTTO project source record
 Recorded: 2026-12-04
-
 Repository: https://github.com/famintt/OTTO.git
-Local base commit: 5a39861f5c59f758d17985ede09a4ea804616253 (OTTO_v1.6.4)
-Target work in progress: OTTO 1.6.5 installer empty-instdir and force-stop fix candidate
 
-The base commit is the prior 1.6.4 source, not the full source for this patch. 1.6.5 makes the installer stop hook independent of $INSTDIR, repairs an empty $INSTDIR before SetOutPath writes, and logs stage/dir values to %TEMP%. The final artifact directory must include an exact 1.6.5 source commit, a matching clean source archive, and source-to-package.json. That manifest supersedes this pre-build record for exact package-to-source mapping; this record alone does not claim a final source archive or reproducible build.
+Local base commit: bf34563ffbe720d1736d2d30af69744825fd57ab (OTTO_v1.6.5)
+Target work in progress: OTTO 1.6.6 installer orphan-process and stale-registration fix candidate
 
-No root project LICENSE was available during this investigation. PROJECT-LICENSE.txt has intentionally not been fabricated. The maintainer must supply the project's actual license text before any distribution that requires it. Bundled third-party components keep their own license files under docs/release-materials/.
+The base commit is the prior 1.6.5 source, not the full source for this patch. 1.6.6 makes the installer stop hook also end the app's leftover otter-client.exe/mihomo.exe children (killed by name for the OTTO-specific binary, by install-dir path otherwise), and clears a stale uninstall registration when the registered directory has no uninstall.exe, so the "already installed" page is skipped instead of dead-ending on "uninstall failed". The final artifact directory must include an exact 1.6.6 source commit, a matching clean source archive, and source-to-package.json. That manifest supersedes this pre-build record for exact package-to-source mapping; this record alone does not claim a final source archive or reproducible build.

@@ -21,7 +21,8 @@ Function OttoLogStage
   Pop $0
 FunctionEnd
 ; 应用关窗只会收进托盘(WM_CLOSE 不退出),所以先礼貌结束进程树,再无条件强制结束;
-; 不依赖 $INSTDIR 是否已知,避免安装目录为空时漏杀导致文件被占用。
+; 主程序被强杀后它拉起的 otter-client.exe / mihomo.exe 会变成孤儿进程,继续占用
+; 安装目录里的可执行文件,安装器就会报"无法打开要写入的文件"。因此这里连子进程一起清理。
 !macro OttoStopRunningAppBody
   Push $0
   Push $1
@@ -29,18 +30,29 @@ FunctionEnd
   nsExec::ExecToStack 'taskkill /IM OTTO.exe /T'
   Pop $0
   Pop $1
-  Sleep 800
+  Sleep 600
   StrCpy $2 0
   ${Do}
     nsExec::ExecToStack 'taskkill /IM OTTO.exe /F /T'
     Pop $0
     Pop $1
-    Sleep 400
-    IntOp $2 $2 + 1
-    ${If} $0 != "0"
-      ${ExitDo}
+    ; otter-client.exe 是 OTTO 专有名字,可以直接按名结束。
+    nsExec::ExecToStack 'taskkill /IM otter-client.exe /F /T'
+    Pop $0
+    Pop $1
+    ; mihomo.exe 可能与其它代理软件重名,只结束路径在安装目录内的实例。
+    ${If} $INSTDIR != ""
+      FileOpen $1 "$TEMP\OTTO-stop-install.ps1" w
+      FileWrite $1 "Get-CimInstance Win32_Process | Where-Object ExecutablePath -like '$INSTDIR\*' | Invoke-CimMethod -MethodName Terminate -ErrorAction SilentlyContinue | Out-Null$\r$\n"
+      FileClose $1
+      DetailPrint "Stopping leftover processes in $INSTDIR"
+      nsExec::ExecToStack 'powershell -NoProfile -ExecutionPolicy Bypass -File "$TEMP\OTTO-stop-install.ps1"'
+      Pop $0
+      Pop $1
     ${EndIf}
-  ${LoopWhile} $2 < 5
+    Sleep 500
+    IntOp $2 $2 + 1
+  ${LoopWhile} $2 < 3
   Pop $2
   Pop $1
   Pop $0
@@ -73,6 +85,15 @@ Function OttoInitializeInstallDir
   ; and keeping old currentUser installations in the same registry hive.
   ReadRegStr $OttoPreviousDir SHCTX "Software\famintt\OTTO" ""
   ${If} $OttoPreviousDir != ""
+    ; 上次安装被中断时目录里没有 uninstall.exe,注册表却仍写着"已安装";
+    ; 这时"已安装"页里选卸载只会得到"无法卸载"。清掉卸载登记后安装器会跳过该页,
+    ; 直接就地覆盖安装(安装目录仍取自注册表记录)。
+    ${IfNot} ${FileExists} "$OttoPreviousDir\uninstall.exe"
+      DetailPrint "Removing stale uninstall registration for $OttoPreviousDir"
+      DeleteRegKey SHCTX "${UNINSTKEY}"
+      StrCpy $R9 "GUIINIT-STALE"
+      Call OttoLogStage
+    ${EndIf}
     Return
   ${EndIf}
   ; A machine without D: keeps Tauri's usable current-user fallback. Changing

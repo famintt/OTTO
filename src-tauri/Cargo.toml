@@ -1,6 +1,6 @@
 [package]
 name = "otto"
-version = "1.6.5"
+version = "1.6.6"
 description = "OTTO — mihomo 内核桌面客户端"
 authors = ["famintt"]
 edition = "2021"
