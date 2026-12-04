@@ -2,7 +2,7 @@
 
 基于 **mihomo** 内核的多平台代理客户端(Rust + Tauri 2 + React 18)。支持的协议：`vless` / `tuic` / `snell` / `anytls`，以及 `otter`（经官方 otter-client 二级内核桥接，订阅里夹带的 `otter://` 会被自动识别）。
 
-**1.4.0 重点：Android 端真正可用（内核 + VPN 接管 + otter 全部跑通）。**
+**1.5.0 重点：支持 Clash 格式订阅（`?format=clash`），机场给的 `proxies:` 列表原样交给内核。**
 
 ### Windows（本页资产）
 
@@ -39,6 +39,12 @@
 2. 打开「订阅」页，粘贴订阅链接或节点链接导入
 3. 点右上角「启动内核」；需要接管全部流量时在「设置」里打开 TUN（建议以管理员身份运行）
 4. otter 节点：订阅里带 `otter://` 链接就会自动出现在「代理」页（名字 `Otter` / `Otter 2` …），无需任何手工设置
+
+### 1.5.0 变更
+
+- **Clash 格式订阅**：订阅链接返回 `proxies:` 列表时（机场常见的 `?format=clash`），OTTO 直接把每条 proxy 原样并进生成的 `config.yaml`，因此 vmess / hysteria2 / ss / trojan / snell v5-v6 等 OTTO 自己没有解析器的协议也能正常用；节点字段（ws-opts、reality-opts、obfs-opts、skip-cert-verify …）全部保留，重名自动加序号，整份配置被 base64 包一层也支持
+- **导入错误更可诊断**：解析不到节点时不再一律「没有可识别的节点」，而是区分「这是 sing-box 格式，请加 `?format=clash`」「返回的是 JSON」等情况
+- 订阅页提示文案补充 Clash 形式；`Profile` 增加 `clash_yaml` 保存原文，内核重启/切换配置时重新解析
 
 ### 1.4.0 变更
 

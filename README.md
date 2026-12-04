@@ -4,7 +4,7 @@
 
 ![首页(浅色)](docs/home.png)
 
-> 版本 **1.4.0** · Windows x86_64 / macOS(arm64 + x64)/ Android(arm64,v0.2.6 起)· 安装包内置 mihomo v1.19.34;桌面版另带官方 otter-client v0.2.6,Android 版用 otter 的官方 JNI 库,均无需另装内核。
+> 版本 **1.5.0** · Windows x86_64 / macOS(arm64 + x64)/ Android(arm64,v0.2.6 起)· 安装包内置 mihomo v1.19.34;桌面版另带官方 otter-client v0.2.6,Android 版用 otter 的官方 JNI 库,均无需另装内核。
 
 ## 下载安装
 
@@ -12,10 +12,10 @@
 
 | 平台 | 资产 | 说明 |
 | --- | --- | --- |
-| Windows 10/11 x64 | `OTTO_1.4.0_x64-setup.exe` | 双击安装(当前用户安装,免管理员);需要 TUN 时以管理员身份运行 |
-| macOS 11+ (Apple Silicon) | `OTTO_v1.4.0_aarch64.dmg` | 拖进「应用程序」;未做公证,首次打开请右键「打开」 |
-| macOS 11+ (Intel) | `OTTO_v1.4.0_x64.dmg` | 同上 |
-| Android 8.0+ arm64 | `OTTO_v1.4.0_arm64.apk` | 装好后点「启动内核」授权 VPN 即可接管全部流量;仅 arm64(真机),模拟器请自行编译 x86_64 |
+| Windows 10/11 x64 | `OTTO_1.5.0_x64-setup.exe` | 双击安装(当前用户安装,免管理员);需要 TUN 时以管理员身份运行 |
+| macOS 11+ (Apple Silicon) | `OTTO_v1.5.0_aarch64.dmg` | 拖进「应用程序」;未做公证,首次打开请右键「打开」 |
+| macOS 11+ (Intel) | `OTTO_v1.5.0_x64.dmg` | 同上 |
+| Android 8.0+ arm64 | `OTTO_v1.5.0_arm64.apk` | 装好后点「启动内核」授权 VPN 即可接管全部流量;仅 arm64(真机),模拟器请自行编译 x86_64 |
 
 首次启动即自动识别自带的 mihomo 内核。macOS 版设置系统代理会弹一次管理员密码框(走 `networksetup`),备份原值可还原。
 
@@ -24,7 +24,7 @@
 - **内核托管**:自动生成 `config.yaml`、拉起/停止 mihomo、stdout/stderr 实时转发到「日志」页、版本探测、内存与流量采样、看门狗自动重启(5 次退避)、退出时回收子进程
 - **首页仪表盘**:实时上/下行速度面积图(60 秒)、系统代理与 TUN 开关、出站模式(规则/全局/直连)、活跃连接数、流量环形统计、内核内存、启动时间、网络检测
 - **代理页**:策略组 + 节点列表、协议标签(Vless / Tuic / Snell / AnyTLS)、延迟测试、一键切换(`PUT /proxies/{group}`)
-- **订阅页**:订阅 URL 或单条节点链接导入,自动 base64 解码、多协议混合订阅、本地持久化、手动更新
+- **订阅页**:订阅 URL 或单条节点链接导入,自动 base64 解码、多协议混合订阅、本地持久化、手动更新;**支持 Clash 格式订阅**(`?format=clash` 这类返回 `proxies:` 列表的机场),其 `proxies` 原样并入生成的 config.yaml,于是 vmess / hysteria2 / ss / trojan 等本客户端不单独解析的协议也能直接用
 - **Otter 协议桥接**:mihomo 本身不支持 otter 的私有握手,OTTO 托管官方 `otter-client.exe` 作二级内核,把它开出的本地 SOCKS5 并入「Otter」出站,与其它协议共用分组与分流规则。**otter 节点完全由订阅驱动**:订阅里夹带的 `otter://` 链接会在导入/启用配置时自动识别并拉起(一条链接一个实例,对应 Otter / Otter 2 …),切换到不含 otter 的配置会自动停掉;设置页只展示二级内核状态,不再需要手工粘贴链接
 - **连接 / 规则 / 日志**:直接映射 mihomo 的 `/connections`、`/rules` 与日志流
 - **系统集成**:系统代理(Windows:HKCU Internet Settings + `InternetSetOption` 广播;macOS:`networksetup` + osascript 提权;两边都备份原值可还原)、开机自启(Windows 注册表 Run / macOS LaunchAgent)、托盘图标与菜单(仅桌面)、关闭窗口收进托盘、TUN 虚拟网卡
@@ -40,7 +40,16 @@
 | AnyTLS | `anytls://` | password、sni、alpn、insecure、client-fingerprint |
 | Otter | `otter://` | 订阅里夹带即自动识别(可多条)。走 `otter-client.exe` 二级内核 → 本地 SOCKS5 → mihomo socks5 出站 |
 
-订阅里其它协议(ss / vmess / trojan / hysteria2 …)会被自动跳过,不会污染节点列表。
+### 订阅格式
+
+订阅有两种常见返回形式,OTTO 都能吃:
+
+| 形式 | 例子 | 处理方式 |
+| --- | --- | --- |
+| URI 列表(base64 或明文) | `vless://…` `tuic://…` `otter://…` 逐行 | 由 OTTO 解析成出站;不认识的协议(如 `ss://`)自动跳过 |
+| Clash 配置(YAML) | 链接带 `?format=clash`,正文是 `proxies:` 列表 | `proxies` **原样**并入生成的 `config.yaml` 交给内核,所以 vmess / hysteria2 / ss / trojan / snell v5-v6 等都能直接用(OTTO 不需要认全协议) |
+
+Clash 形式会连同节点自身的全部字段(ws-opts、reality-opts、obfs-opts、skip-cert-verify… )一起保留;重名节点自动加序号。整份配置被 base64 包一层也支持。
 
 ## 截图
 
