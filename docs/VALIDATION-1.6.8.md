@@ -76,4 +76,7 @@ git diff --check
 ```text
 869e2133533f7da404096335cd8da47b75fd7a6669ea02e9c4be23df21e2530d  OTTO_1.6.8_android-arm64.apk      54,148,495 字节
 aa730b44864122ec76650b253d5d23005e42ed8af620b72c02dcf7526ee796d6  OTTO_1.6.8_android-universal.apk  87,080,695 字节
+c65f36f0f1edd1e3777c9a17b08c5901c330006f9c548d39cca10c06af953455  OTTO_1.6.8-source.zip             3,265,594 字节（commit f0c8a72）
 ```
+
+安卓平台层（`src-tauri/gen/android` 下的 Kotlin 与 gradle 文件）此前被 .gitignore 排除，本次一并入库，`isActive` 修复才会随源码分发。标签 `OTTO_v1.6.8` 指向 f0c8a72。
