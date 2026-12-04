@@ -9,39 +9,47 @@ Var OttoInstallDirInitialized
 Var OttoPreviousDir
 Var OttoMigrationExitCode
 
-; 安装/升级前先让正在运行的实例退出：否则旧版卸载器删不掉被占用的 OTTO.exe，
-; 用户只会看到 无法卸载!。先发 WM_CLOSE 让应用自己停掉 mihomo/otter 子进程，
-; 10 秒后仍在运行才强制结束进程树。taskkill 无匹配进程时退出码非 0，可直接跳过。
-Function OttoStopRunningApp
+; 安装/升级/卸载前让正在运行的实例退出。关窗只会收进托盘，WM_CLOSE 不保证退出，
+; 因此先礼貌关闭，再用 taskkill /F /T 结束进程树；taskkill 无匹配进程时退出码非 0，可据此判断已全部退出。
+!macro OttoStopRunningAppBody
   Push $0
   Push $1
   Push $2
-  nsExec::ExecToStack taskkill /IM OTTO.exe
+  nsExec::ExecToStack 'taskkill /IM OTTO.exe /T'
   Pop $0
   Pop $1
-  ${If} $0 == "0"
-    StrCpy $1 0
-    ${Do}
-      Sleep 500
-      IntOp $1 $1 + 1
-      nsExec::ExecToStack taskkill /IM OTTO.exe
-      Pop $0
-      Pop $2
-      ${If} $0 != "0"
-        ${ExitDo}
-      ${EndIf}
-    ${LoopWhile} $1 < 20
-    ${If} $0 == "0"
-      DetailPrint OTTO-did-not-exit-force-killing-tree
-      nsExec::ExecToStack taskkill /IM OTTO.exe /F /T
-      Pop $0
-      Pop $2
-      Sleep 800
+  Sleep 700
+  ${If} ${FileExists} "$INSTDIR\OTTO.exe"
+    ClearErrors
+    FileOpen $2 "$INSTDIR\OTTO.exe" a
+    ${IfNot} ${Errors}
+      FileClose $2
+    ${Else}
+      StrCpy $2 0
+      ${Do}
+        nsExec::ExecToStack 'taskkill /IM OTTO.exe /F /T'
+        Pop $0
+        Pop $1
+        Sleep 300
+        IntOp $2 $2 + 1
+        ${If} $0 != "0"
+          ${ExitDo}
+        ${EndIf}
+      ${LoopWhile} $2 < 10
     ${EndIf}
   ${EndIf}
   Pop $2
   Pop $1
   Pop $0
+!macroend
+
+Function OttoStopRunningApp
+  !insertmacro OttoStopRunningAppBody
+FunctionEnd
+
+; 卸载器只能调用 un. 前缀的函数，逻辑与安装侧共用同一个宏。
+Function un.OttoStopRunningApp
+  !insertmacro OttoStopRunningAppBody
 FunctionEnd
 
 ; Tauri includes this file before it declares its variables/constants. Define
@@ -127,4 +135,9 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+
+; 卸载时同样先结束占用可执行文件的实例，否则 Windows 删除不了正在运行的 OTTO.exe。
+!macro NSIS_HOOK_PREUNINSTALL
+  Call un.OttoStopRunningApp
+!macroend
 !endif

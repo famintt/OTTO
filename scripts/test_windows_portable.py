@@ -175,6 +175,60 @@ class InstallerHookTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertTrue((root / "never-run.exe").is_file())
 
+    def test_bundle_config_actually_wires_the_hooks(self):
+        # Tauri 只编译 bundle.windows.nsis.installerHooks 指向的文件；
+        # 少了这一项，钩子就是死代码（1.6.2/1.6.3 的安装器曾因此完全没生效）。
+        project = Path(__file__).resolve().parent.parent
+        config = json.loads((project / "src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
+        nsis = config["bundle"]["windows"]["nsis"]
+        self.assertEqual(nsis.get("installerHooks"), "windows/installer-hooks.nsh")
+        self.assertTrue((project / "src-tauri" / nsis["installerHooks"]).is_file())
+        hooks = (project / "src-tauri/windows/installer-hooks.nsh").read_text(encoding="utf-8")
+        for needle in ("Function OttoStopRunningApp", "NSIS_HOOK_PREUNINSTALL", "taskkill /IM OTTO.exe /F /T", "NSIS_HOOK_PREINSTALL"):
+            self.assertIn(needle, hooks)
+
+    def test_uninstall_hook_compiles_into_an_uninstaller(self):
+        import os
+        import shutil
+        import subprocess
+        compiler = os.environ.get("OTTO_MAKENSIS") or shutil.which("makensis")
+        if not compiler and os.environ.get("LOCALAPPDATA"):
+            cached = sorted((Path(os.environ["LOCALAPPDATA"]) / "tauri").glob("NSIS-*/makensis.exe"))
+            compiler = str(cached[-1]) if cached else None
+        if not compiler:
+            self.skipTest("makensis unavailable; set OTTO_MAKENSIS to compile the hooks")
+        hook = Path(__file__).resolve().parent.parent / "src-tauri/windows/installer-hooks.nsh"
+        with tempfile.TemporaryDirectory(prefix="OTTO NSIS uninstall ") as temporary:
+            root = Path(temporary)
+            harness = root / "hook-uninstall.nsi"
+            source = chr(10).join([
+                'Unicode true',
+                '!include "MUI2.nsh"',
+                '!include "FileFunc.nsh"',
+                '!include "LogicLib.nsh"',
+                f'!include "{hook}"',
+                'Var CmdLineInstallDir',
+                'Name "OTTO hook compilation only"',
+                'RequestExecutionLevel user',
+                f'OutFile "{root / "never-run-uninstall.exe"}"',
+                'InstallDir "placeholder\\OTTO"',
+                '!insertmacro MUI_PAGE_INSTFILES',
+                '!insertmacro MUI_LANGUAGE "English"',
+                '!insertmacro NSIS_HOOK_PREFINISHPAGE',
+                'Section "Compile test"',
+                '  SetOutPath "$INSTDIR"',
+                '  WriteUninstaller "$INSTDIR\\uninstall.exe"',
+                'SectionEnd',
+                'Section "Uninstall"',
+                '  !insertmacro NSIS_HOOK_PREUNINSTALL',
+                'SectionEnd',
+            ])
+            harness.write_text(source, encoding="utf-8")
+            result = subprocess.run([compiler, "/V2", "/NOCD", str(harness)],
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue((root / "never-run-uninstall.exe").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

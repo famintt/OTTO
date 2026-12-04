@@ -52,6 +52,22 @@ python scripts/release_tools.py sources
 
 `assemble` 再次检查生产配置、信任清单及法律/源码材料，要求唯一非空产物；已有候选目录会拒绝覆盖。目录包含包、legal/、两份清单、发布说明、候选记录和 SHA256SUMS。输出哈希用于校验最终分发完整性，不能取代上游下载信任。候选记录标为 `candidate-not-published`，不要将它改称已发布。
 
+## Windows 1.6.4（安装器钩子接线修复）
+
+- **根因**：`src-tauri/tauri.conf.json` 的 `bundle.windows.nsis` 从未声明 `installerHooks`，`src-tauri/windows/installer-hooks.nsh` 只被单元测试引用；生成的 `installer.nsi` 里没有任何 `taskkill` / `OttoStopRunningApp`。因此 1.6.0–1.6.3 的“安装前关闭运行实例、默认安装到 `D:\Program Files\OTTO`、`/D` 处理、跨目录迁移、Portable 标记清理”全是死代码。
+- **用户可见现象**：覆盖安装报 `无法打开要写入的文件: D:\Program Files\OTTO\OTTO.exe`；在“已安装”页选择“卸载 OTTO”报 `无法卸载！`。旧实例被托盘图标隐藏后，普通 WM_CLOSE 不会退出进程，文件一直被占用。
+- **修复**：`bundle.windows.nsis.installerHooks = "windows/installer-hooks.nsh"`；钩子改为 `!macro OttoStopRunningAppBody` 供 `Function OttoStopRunningApp`（安装侧）与 `Function un.OttoStopRunningApp`（卸载侧）共用：先 `taskkill /IM OTTO.exe /T` 礼貌关闭，再用 `FileOpen $INSTDIR\OTTO.exe` 独占打开判断是否仍被占用，必要时最多 10 次 `taskkill /IM OTTO.exe /F /T`；`NSIS_HOOK_PREUNINSTALL` 调用 `un.OttoStopRunningApp`。
+- **为什么此前“看着能装”**：静默安装复用了注册表里的旧安装目录，没有触发删除正在运行的 exe，掩盖了钩子缺失。
+- **回归测试**：`scripts/test_windows_portable.py::InstallerHookTests` 断言 `installerHooks` 确实接线、钩子包含停止逻辑，并用真实 makensis 编译带 `NSIS_HOOK_PREUNINSTALL` 的卸载器（不运行安装器）。
+
+```bash
+npm exec --yes --package=pnpm@9.15.9 -- pnpm tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis -- --locked
+python scripts/build_windows_portable.py --output-dir release-candidate/windows-1.6.4
+python scripts/smoke_windows_portable.py --archive release-candidate/windows-1.6.4/OTTO_1.6.4_x64-portable.zip --report release-candidate/windows-1.6.4/portable-smoke.json
+```
+
+验收范围与局限见 `docs/VALIDATION-1.6.4.md`。
+
 ## Windows 1.6.3（Otter 节点名与端口分配）
 
 1.6.2 在真实 18 节点订阅上仍然只有部分 Otter 可用，原因是两处：

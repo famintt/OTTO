@@ -2,11 +2,9 @@ OTTO project source record
 Recorded: 2026-12-04
 
 Repository: https://github.com/famintt/OTTO.git
-Local base commit: 1a03a01d4a998c225ea2b51e8551c4058d179f36 (OTTO_v1.6.1)
-Target work in progress: OTTO 1.6.2 Otter multi-instance fix candidate
+Local base commit: 3f023a46b857cce248369b1ffcf9cca1439ad1a8 (OTTO_v1.6.3)
+Target work in progress: OTTO 1.6.4 installer hook wiring fix candidate
 
-The base commit is the prior 1.6.1 source, not the full source for this patch. 1.6.2 additionally fixes Otter multi-instance startup (admin port) and the installer running-instance guard. The final artifact directory must include an exact 1.6.2 source commit, matching clean source archive, and source-to-package.json. That manifest supersedes this pre-build record for exact package-to-source mapping; this record alone does not claim a final source archive or reproducible build.
+The base commit is the prior 1.6.3 source, not the full source for this patch. 1.6.4 wires src-tauri/windows/installer-hooks.nsh into bundle.windows.nsis.installerHooks; before this change the hooks were never compiled, so the installer could not stop a running OTTO.exe and both overwrite-install and uninstall failed. The final artifact directory must include an exact 1.6.4 source commit, a matching clean source archive, and source-to-package.json. That manifest supersedes this pre-build record for exact package-to-source mapping; this record alone does not claim a final source archive or reproducible build.
 
-No root project LICENSE was available during this investigation. PROJECT-LICENSE.txt has intentionally not been fabricated. The maintainer must supply the project's actual licensing grant and review its compatibility with the delivered components before a release is approved.
-
-Third-party pinned source archives and their provenance are recorded in MIHOMO-SOURCE.txt, OTTER-SOURCE.txt and UPSTREAM-EVIDENCE.json. These materials do not substitute for the final OTTO project source delivery.
+No root project LICENSE was available during this investigation. PROJECT-LICENSE.txt has intentionally not been fabricated. The maintainer must supply the project's actual license text before any distribution that requires it. Bundled third-party components keep their own license files under docs/release-materials/.
