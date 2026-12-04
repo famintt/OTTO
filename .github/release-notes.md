@@ -9,6 +9,17 @@
 - 不按名强杀 mihomo.exe：它可能与其它代理软件重名，只结束路径位于安装目录内的实例，避免误杀。
 - 保留 1.6.5 的空目录兜底、%TEMP%\OTTO-install.log 诊断日志、-otter 节点命名，以及 1.6.3 的端口唯一分配与 1.6.4 的钩子接线。
 
+## 平台与 Otter 协议支持
+
+| 平台 | 本次发布 | Otter 协议 |
+| --- | --- | --- |
+| Windows 10/11 x64 | 安装版 + 便携版（已实机验证） | 支持多节点：随包 `otter-client.exe` 子进程开出本地 SOCKS5，再并入 mihomo 代理组 |
+| Android 8.0+ arm64 | 未附 APK，仅源码可构建；未做真机验收 | 支持，但**仅单个 Otter 节点**；用官方 JNI `libotter_android.so` 在进程内启动，测延迟前需先启动主内核 |
+| macOS 11+ | 未附产物（CI 可构建，无 Otter 资源） | **不支持**：只有 mihomo，含 Otter 的配置会明确报错而不是静默失败 |
+| iOS | 仅代码骨架，无产物 | 不支持 |
+
+> 也就是说，Otter 协议目前只在 Windows 上完整可用，Android 受限（单节点、未真机验证），macOS / iOS 不支持。
+
 ## 下载
 
 - OTTO_1.6.6_x64-setup.exe — Windows 10/11 x64 安装版，全新安装默认 D:\Program Files\OTTO，已有安装保留原位置升级；安装前结束运行中的实例与其残留子进程。
