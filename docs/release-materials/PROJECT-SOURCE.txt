@@ -2,9 +2,9 @@ OTTO project source record
 Recorded: 2026-12-04
 
 Repository: https://github.com/famintt/OTTO.git
-Local base commit: 3f023a46b857cce248369b1ffcf9cca1439ad1a8 (OTTO_v1.6.3)
-Target work in progress: OTTO 1.6.4 installer hook wiring fix candidate
+Local base commit: 5a39861f5c59f758d17985ede09a4ea804616253 (OTTO_v1.6.4)
+Target work in progress: OTTO 1.6.5 installer empty-instdir and force-stop fix candidate
 
-The base commit is the prior 1.6.3 source, not the full source for this patch. 1.6.4 wires src-tauri/windows/installer-hooks.nsh into bundle.windows.nsis.installerHooks; before this change the hooks were never compiled, so the installer could not stop a running OTTO.exe and both overwrite-install and uninstall failed. The final artifact directory must include an exact 1.6.4 source commit, a matching clean source archive, and source-to-package.json. That manifest supersedes this pre-build record for exact package-to-source mapping; this record alone does not claim a final source archive or reproducible build.
+The base commit is the prior 1.6.4 source, not the full source for this patch. 1.6.5 makes the installer stop hook independent of $INSTDIR, repairs an empty $INSTDIR before SetOutPath writes, and logs stage/dir values to %TEMP%. The final artifact directory must include an exact 1.6.5 source commit, a matching clean source archive, and source-to-package.json. That manifest supersedes this pre-build record for exact package-to-source mapping; this record alone does not claim a final source archive or reproducible build.
 
 No root project LICENSE was available during this investigation. PROJECT-LICENSE.txt has intentionally not been fabricated. The maintainer must supply the project's actual license text before any distribution that requires it. Bundled third-party components keep their own license files under docs/release-materials/.

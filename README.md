@@ -4,16 +4,16 @@
 
 ![首页(浅色)](docs/home.png)
 
-> **OTTO 1.6.4**：修掉安装包钩子从未被编入的问题。1.6.0–1.6.3 的安装器实际上没有关闭正在运行的实例，覆盖安装会报“无法打开要写入的文件”，卸载会报“无法卸载！”。1.6.4 在 `bundle.windows.nsis` 声明 `installerHooks` 并让安装、升级、卸载前都强制结束 OTTO 进程树（含子进程）。1.6.3 的 Otter 节点名取自订阅 `#片段`、同批实例端口唯一，以及 1.6.2 的 Portable 标记清理继续保留。Windows 提供安装版和 Portable 便携版，包含 1.6.0 的常见订阅解析及代理组节点选择修复。基于 mihomo v1.19.34，支持该内核已实现的全部 Clash 出站协议，Windows 另带 Otter v0.2.6 桥接。macOS 当前仅支持 mihomo；Android 使用 mihomo 与 Otter JNI。
+> **OTTO 1.6.5**：安装器兜底修复。1.6.4 已把 `installerHooks` 真正编入安装器，但用户机上仍复现“无法打开要写入的文件：`\OTTO.exe`”，说明安装时 `$INSTDIR` 为空。1.6.5 在安装前无条件结束 OTTO 进程树、把空安装目录兜底为 `D:\Program Files\OTTO`，并把 `stage/安装目录/上次目录/命令行` 写入 `%TEMP%\OTTO-install.log`，失败时可直接复核。同版本还把 Otter 节点名改成“机器名-otter”，不再把订阅里的 `-www.apple.com`（TLS server_name）当成节点名。Windows 提供安装版和 Portable 便携版，包含 1.6.0 的常见订阅解析及代理组节点选择修复。基于 mihomo v1.19.34，支持该内核已实现的全部 Clash 出站协议，Windows 另带 Otter v0.2.6 桥接。macOS 当前仅支持 mihomo；Android 使用 mihomo 与 Otter JNI。
 
 ## 下载安装
 
-下载已发布版本请到 [Releases](https://github.com/famintt/OTTO/releases)。1.6.4 的 Windows 构建提供以下两种形式；本地产物和实际发布状态以发布记录为准：
+下载已发布版本请到 [Releases](https://github.com/famintt/OTTO/releases)。1.6.5 的 Windows 构建提供以下两种形式；本地产物和实际发布状态以发布记录为准：
 
 | 平台 | 资产 | 说明 |
 | --- | --- | --- |
-| Windows 10/11 x64 安装版 | `OTTO_1.6.4_x64-setup.exe` | 全新安装默认 `D:\Program Files\OTTO`；已有安装保留原位置，安装前自动结束运行中的实例；TUN 需要管理员权限 |
-| Windows 10/11 x64 Portable | `OTTO_1.6.4_x64-portable.zip` | 解压到可写目录，运行 `OTTO.exe`；自带两个内核，数据存放在程序旁 `data/` |
+| Windows 10/11 x64 安装版 | `OTTO_1.6.5_x64-setup.exe` | 全新安装默认 `D:\Program Files\OTTO`；已有安装保留原位置，安装前自动结束运行中的实例；TUN 需要管理员权限 |
+| Windows 10/11 x64 Portable | `OTTO_1.6.5_x64-portable.zip` | 解压到可写目录，运行 `OTTO.exe`；自带两个内核，数据存放在程序旁 `data/` |
 | macOS 11+ (Apple Silicon / Intel) | 历史 DMG / 对应架构自行构建 | 仅 mihomo；未做 Apple 公证；本次 Windows 验证不能替代 macOS 验收 |
 | Android 8.0+ arm64 | 历史 APK / ARM64 自行构建 | VPN 与升级兼容性仍需真机验收；Android 当前仅支持单个 Otter 节点 |
 

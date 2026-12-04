@@ -52,6 +52,22 @@ python scripts/release_tools.py sources
 
 `assemble` 再次检查生产配置、信任清单及法律/源码材料，要求唯一非空产物；已有候选目录会拒绝覆盖。目录包含包、legal/、两份清单、发布说明、候选记录和 SHA256SUMS。输出哈希用于校验最终分发完整性，不能取代上游下载信任。候选记录标为 `candidate-not-published`，不要将它改称已发布。
 
+## Windows 1.6.5（安装目录兜底、强制结束与 Otter 命名）
+
+- **用户机现象**：1.6.4 覆盖安装仍报 `无法打开要写入的文件: \OTTO.exe`（`$INSTDIR` 为空，所以 `SetOutPath $INSTDIR` 没有目标），在“已安装”页选择“卸载 OTTO”仍报 `无法卸载！`。
+- **修复**：`OttoStopRunningAppBody` 不再依赖 `$INSTDIR` 是否存在，先 `taskkill /IM OTTO.exe /T` 礼貌关闭、800ms 后最多 5 次 `taskkill /IM OTTO.exe /F /T` 无条件强杀进程树；`NSIS_HOOK_PREINSTALL` 在 `SetOutPath` 之后发现 `$INSTDIR` 为空时兜底为 `D:\Program Files\OTTO`（D: 不可用时为 `$LOCALAPPDATA\OTTO`），再执行一次停止与迁移。
+- **可诊断**：新增 `Function OttoLogStage`，把 `stage`、`$INSTDIR`、`$OttoPreviousDir`、`$CmdLineInstallDir`、初始化标志追加到 `%TEMP%\OTTO-install.log`，用户机上失败时可直接看这一步的取值。
+- **Otter 节点名**：订阅 URI 的 `#片段` 形如 `KR-DANDAN-www.apple.com`，末尾是 TLS server_name 而不是节点名；1.6.5 去掉该段并加 `-otter` 后缀，得到 `KR-DANDAN-otter`，已带后缀或无法识别时保持原样。
+
+```bash
+cargo clean --manifest-path src-tauri/Cargo.toml -p otto
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+npm exec --yes --package=pnpm@9.15.9 -- pnpm tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis -- --locked
+python scripts/build_windows_portable.py --output-dir release-candidate/windows-1.6.5
+python scripts/smoke_windows_portable.py --archive release-candidate/windows-1.6.5/OTTO_1.6.5_x64-portable.zip --report release-candidate/windows-1.6.5/portable-smoke.json
+```
+
+验收范围与局限见 `docs/VALIDATION-1.6.5.md`。
 ## Windows 1.6.4（安装器钩子接线修复）
 
 - **根因**：`src-tauri/tauri.conf.json` 的 `bundle.windows.nsis` 从未声明 `installerHooks`，`src-tauri/windows/installer-hooks.nsh` 只被单元测试引用；生成的 `installer.nsi` 里没有任何 `taskkill` / `OttoStopRunningApp`。因此 1.6.0–1.6.3 的“安装前关闭运行实例、默认安装到 `D:\Program Files\OTTO`、`/D` 处理、跨目录迁移、Portable 标记清理”全是死代码。

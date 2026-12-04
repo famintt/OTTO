@@ -744,7 +744,19 @@ pub fn otter_display_name(link: &str, index: usize) -> String {
     if cleaned.is_empty() {
         return if index == 0 { "Otter".to_string() } else { format!("Otter {}", index + 1) };
     }
-    cleaned.chars().take(64).collect()
+    // 订阅把 SNI(如 www.apple.com) 拼在片段末尾,那只是 TLS server_name,不是节点名。
+    // 节点名取前面的主机名并加 -otter 后缀,与订阅里 mihomo 节点的命名方式保持一致。
+    let host = strip_sni_suffix(cleaned);
+    if host.ends_with("-otter") { return host.chars().take(64).collect(); }
+    format!("{host}-otter").chars().take(64).collect()
+}
+
+/// 去掉片段末尾的 `<主机名>.<域名>` 段;片段本身不含点号时原样返回。
+fn strip_sni_suffix(name: &str) -> &str {
+    match name.rsplit_once('-') {
+        Some((head, tail)) if !head.is_empty() && tail.contains('.') => head,
+        _ => name,
+    }
 }
 
 pub fn preview_otter(links: &[String]) -> Vec<(String, u16)> {
@@ -999,13 +1011,15 @@ mod tests {
     #[test]
     fn otter_node_names_come_from_the_uri_fragment() {
         let link = format!("otter://AAAA?x=1#KR%2DDANDAN%2Dwww.apple.com");
-        assert_eq!(otter_display_name(&link, 0), "KR-DANDAN-www.apple.com");
-        assert_eq!(otter_display_name("otter://AAAA#JP-TKY", 3), "JP-TKY");
+        assert_eq!(otter_display_name(&link, 0), "KR-DANDAN-otter");
+        assert_eq!(otter_display_name("otter://AAAA#JP-TKY", 3), "JP-TKY-otter");
+        // 已经带 -otter 后缀的片段不重复追加
+        assert_eq!(otter_display_name("otter://AAAA#SG-HZ-otter", 1), "SG-HZ-otter");
         // 没有片段或片段为空时退回序号名,保持旧界面习惯。
         assert_eq!(otter_display_name("otter://AAAA", 0), "Otter");
         assert_eq!(otter_display_name("otter://AAAA#", 4), "Otter 5");
         // 片段里的控制字符被剔除,超长名字截断。
-        assert_eq!(otter_display_name("otter://A#SG%0AHZ", 0), "SGHZ");
+        assert_eq!(otter_display_name("otter://A#SG%0AHZ", 0), "SGHZ-otter");
         let long = format!("otter://A#{}", "x".repeat(80));
         assert_eq!(otter_display_name(&long, 0).chars().count(), 64);
     }

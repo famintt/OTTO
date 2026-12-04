@@ -9,8 +9,19 @@ Var OttoInstallDirInitialized
 Var OttoPreviousDir
 Var OttoMigrationExitCode
 
-; 安装/升级/卸载前让正在运行的实例退出。关窗只会收进托盘，WM_CLOSE 不保证退出，
-; 因此先礼貌关闭，再用 taskkill /F /T 结束进程树；taskkill 无匹配进程时退出码非 0，可据此判断已全部退出。
+; 安装路径一直是黑盒,这里把关键变量写进 $TEMP\OTTO-install.log,
+; 便于在用户机器上复核 $INSTDIR / 注册表记录 / 命令行参数的取值。
+Function OttoLogStage
+  Push $0
+  Push $9
+  FileOpen $0 "$TEMP\OTTO-install.log" a
+  FileWrite $0 "stage=$9 dir=[$INSTDIR] prev=[$OttoPreviousDir] cmd=[$CmdLineInstallDir] init=[$OttoInstallDirInitialized]$\r$\n"
+  FileClose $0
+  Pop $9
+  Pop $0
+FunctionEnd
+; 应用关窗只会收进托盘(WM_CLOSE 不退出),所以先礼貌结束进程树,再无条件强制结束;
+; 不依赖 $INSTDIR 是否已知,避免安装目录为空时漏杀导致文件被占用。
 !macro OttoStopRunningAppBody
   Push $0
   Push $1
@@ -18,26 +29,18 @@ Var OttoMigrationExitCode
   nsExec::ExecToStack 'taskkill /IM OTTO.exe /T'
   Pop $0
   Pop $1
-  Sleep 700
-  ${If} ${FileExists} "$INSTDIR\OTTO.exe"
-    ClearErrors
-    FileOpen $2 "$INSTDIR\OTTO.exe" a
-    ${IfNot} ${Errors}
-      FileClose $2
-    ${Else}
-      StrCpy $2 0
-      ${Do}
-        nsExec::ExecToStack 'taskkill /IM OTTO.exe /F /T'
-        Pop $0
-        Pop $1
-        Sleep 300
-        IntOp $2 $2 + 1
-        ${If} $0 != "0"
-          ${ExitDo}
-        ${EndIf}
-      ${LoopWhile} $2 < 10
+  Sleep 800
+  StrCpy $2 0
+  ${Do}
+    nsExec::ExecToStack 'taskkill /IM OTTO.exe /F /T'
+    Pop $0
+    Pop $1
+    Sleep 400
+    IntOp $2 $2 + 1
+    ${If} $0 != "0"
+      ${ExitDo}
     ${EndIf}
-  ${EndIf}
+  ${LoopWhile} $2 < 5
   Pop $2
   Pop $1
   Pop $0
@@ -57,7 +60,11 @@ FunctionEnd
 !macro NSIS_HOOK_PREFINISHPAGE
 Function OttoInitializeInstallDir
   StrCpy $OttoInstallDirInitialized 1
+  StrCpy $R9 "GUIINIT"
+  Call OttoLogStage
   Call OttoStopRunningApp
+  StrCpy $R9 "GUIINIT-STOPPED"
+  Call OttoLogStage
   ; Never replace an explicitly chosen /D= destination (including spaces).
   ${If} $CmdLineInstallDir != ""
     Return
@@ -121,6 +128,22 @@ FunctionEnd
   ${If} $OttoInstallDirInitialized != 1
     Call OttoInitializeInstallDir
   ${EndIf}
+  ; 兜底:任何原因导致 $INSTDIR 为空时,Tauri 的 SetOutPath 会把文件写到 "\OTTO.exe",
+  ; 这里恢复默认目录,避免安装中间断在写入错误对话框。
+  ${If} $INSTDIR == ""
+    DetailPrint "Restoring empty install directory"
+    StrCpy $INSTDIR "$LOCALAPPDATA\OTTO"
+    Push $0
+    System::Call 'kernel32::GetDriveTypeW(w "D:\") i .r0'
+    ${If} $0 > 1
+      StrCpy $INSTDIR "D:\Program Files\OTTO"
+    ${EndIf}
+    Pop $0
+  ${EndIf}
+  StrCpy $R9 "PREINSTALL"
+  Call OttoLogStage
+  ; 交互式安装时 GUIINIT 之后可能又起过实例,写入文件前再结束一次。
+  Call OttoStopRunningApp
   Call OttoMigrateInstallLocation
   ; Tauri's SetOutPath precedes PREINSTALL. Reset it if silent mode selected
   ; our default, otherwise File would still extract into the previous path.
