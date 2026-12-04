@@ -52,6 +52,22 @@ python scripts/release_tools.py sources
 
 `assemble` 再次检查生产配置、信任清单及法律/源码材料，要求唯一非空产物；已有候选目录会拒绝覆盖。目录包含包、legal/、两份清单、发布说明、候选记录和 SHA256SUMS。输出哈希用于校验最终分发完整性，不能取代上游下载信任。候选记录标为 `candidate-not-published`，不要将它改称已发布。
 
+## Windows 1.6.3（Otter 节点名与端口分配）
+
+1.6.2 在真实 18 节点订阅上仍然只有部分 Otter 可用，原因是两处：
+
+- **节点名被丢弃**：订阅把节点名放在 `otter://…<#片段>` 里（例如 `#KR-DANDAN-www.apple.com`），旧代码忽略片段，把出站统一命名为 `Otter`、`Otter 2`…。1.6.3 在预览与启动两条路径共用 `proxy::otter_display_name`，解码片段并去掉控制字符，超过 64 字符截断；片段缺失或为空时才回退旧序号名；重名仍由配置渲染统一加序号。
+- **同批实例端口相同**：`core::pick_port` 只判断“此刻能否绑定”，一批实例连续取端口会全部拿到同一个 socks/admin 端口，后启动的实例以 10048 退出，界面表现为大量 Otter 节点超时。1.6.3 引入 `otter::PortAllocator`，同一批内先选空闲端口、再选未被本批占用的端口，socks 与 admin 都走它；`enable_admin = false` 仍然保留。
+
+构建与产物：
+
+```sh
+npx --yes pnpm@9.15.9 tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis -- --locked
+python scripts/build_windows_portable.py --output-dir release-candidate/windows-1.6.3
+python scripts/smoke_windows_portable.py --archive release-candidate/windows-1.6.3/OTTO_1.6.3_x64-portable.zip --report release-candidate/windows-1.6.3/portable-smoke.json
+```
+
+验收范围与局限见 `docs/VALIDATION-1.6.3.md`。
 ## Windows 1.6.2（Otter 多实例修复）
 
 1.6.1 在真实环境暴露两处问题，1.6.2 修正并保留既有标签：

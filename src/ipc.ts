@@ -123,7 +123,7 @@ export const api = {
   sysProxy: (on: boolean) => call<void>("sysproxy_set", { on }),
   lanIp: () => call<string>("lan_ip", undefined, "127.0.0.1"),
   appInfo: () => call<{ version: string; work_dir: string; core: string | null; core_version: string | null }>(
-    "app_info", undefined, { version: "1.6.2", work_dir: "", core: null, core_version: null },
+    "app_info", undefined, { version: "1.6.3", work_dir: "", core: null, core_version: null },
   ),
   corePathInfo: () => call<string | null>("core_path_info", undefined, null),
   otterStatus: () => call<OtterStatus>("otter_status", undefined, fallback.otter_status),

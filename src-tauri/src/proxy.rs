@@ -710,10 +710,45 @@ pub fn profile_inputs(profile: &crate::model::Profile) -> Result<(Vec<Node>, Vec
     Ok((nodes, clash, links))
 }
 
+/// otter:// 链接的 #片段 就是订阅给出的节点名(例如 KR-DANDAN-www.apple.com)。
+/// 这里解码百分号转义并去掉控制字符;没有片段时回退到序号名。
+pub fn otter_display_name(link: &str, index: usize) -> String {
+    fn hex_value(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    fn decode(text: &str) -> String {
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let (Some(high), Some(low)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                    out.push(high * 16 + low);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).to_string()
+    }
+    let decoded = link.split_once('#').map(|(_, fragment)| decode(fragment)).unwrap_or_default();
+    let cleaned: String = decoded.chars().filter(|c| !c.is_control()).collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return if index == 0 { "Otter".to_string() } else { format!("Otter {}", index + 1) };
+    }
+    cleaned.chars().take(64).collect()
+}
+
 pub fn preview_otter(links: &[String]) -> Vec<(String, u16)> {
-    links.iter().enumerate().map(|(index, _)| {
-        (if index == 0 { "Otter".into() } else { format!("Otter {}", index + 1) }, 1080)
-    }).collect()
+    links.iter().enumerate().map(|(index, link)| (otter_display_name(link, index), 1080)).collect()
 }
 
 pub fn preview_nodes(settings: &Settings, profile: &crate::model::Profile) -> Result<Vec<crate::model::ProxyNode>, String> {
@@ -960,6 +995,20 @@ fn render_config(
 mod tests {
     use super::*;
     use crate::model::Settings;
+
+    #[test]
+    fn otter_node_names_come_from_the_uri_fragment() {
+        let link = format!("otter://AAAA?x=1#KR%2DDANDAN%2Dwww.apple.com");
+        assert_eq!(otter_display_name(&link, 0), "KR-DANDAN-www.apple.com");
+        assert_eq!(otter_display_name("otter://AAAA#JP-TKY", 3), "JP-TKY");
+        // 没有片段或片段为空时退回序号名,保持旧界面习惯。
+        assert_eq!(otter_display_name("otter://AAAA", 0), "Otter");
+        assert_eq!(otter_display_name("otter://AAAA#", 4), "Otter 5");
+        // 片段里的控制字符被剔除,超长名字截断。
+        assert_eq!(otter_display_name("otter://A#SG%0AHZ", 0), "SGHZ");
+        let long = format!("otter://A#{}", "x".repeat(80));
+        assert_eq!(otter_display_name(&long, 0).chars().count(), 64);
+    }
 
     const VLESS: &str = "vless://11111111-2222-3333-4444-555555555555@vl.example.com:443?encryption=none&security=reality&sni=www.microsoft.com&fp=chrome&pbk=PUBKEY123&sid=abcd&type=ws&path=%2Fws%3Fed%3D2048&host=cdn.example.com&flow=xtls-rprx-vision#VLESS-REALITY-WS";
     const TUIC: &str = "tuic://11111111-2222-3333-4444-555555555555:pa%40ss@tuic.example.com:443?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=tuic.example.com&allow_insecure=1#TUIC-BBR";

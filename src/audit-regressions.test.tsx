@@ -28,7 +28,7 @@ beforeEach(() => {
   vi.mocked(on).mockResolvedValue(null);
   vi.mocked(api.settingsGet).mockResolvedValue(savedSettings());
   vi.mocked(api.coreStatus).mockResolvedValue(status);
-  vi.mocked(api.appInfo).mockResolvedValue({ version: "1.6.2", work_dir: "", core: null, core_version: null });
+  vi.mocked(api.appInfo).mockResolvedValue({ version: "1.6.3", work_dir: "", core: null, core_version: null });
   vi.mocked(api.otterStatus).mockResolvedValue({ running: false, count: 0, socks_port: 0, uptime_secs: 0, link: "", exe: null, error: null, nodes: [] });
   vi.mocked(api.snapshot).mockResolvedValue({ up_speed: 0, down_speed: 0, up_total: 0, down_total: 0, conn_count: 0, mem_bytes: 0, started_at: 0 });
   vi.mocked(api.lanIp).mockResolvedValue("127.0.0.1");

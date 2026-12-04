@@ -87,13 +87,9 @@ fn socks_alive(port: u16) -> bool {
     .is_ok()
 }
 
-/// 出站名:mihomo 里显示的名字,重名会冲突,所以带序号
-fn node_name(i: usize) -> String {
-    if i == 0 {
-        "Otter".to_string()
-    } else {
-        format!("Otter {}", i + 1)
-    }
+/// 出站名:优先使用订阅里 otter://...#节点名 的片段,重名由配置渲染统一去重。
+fn node_name(link: &str, i: usize) -> String {
+    crate::proxy::otter_display_name(link, i)
 }
 
 #[cfg(target_os = "android")]
@@ -215,13 +211,43 @@ fn sink_tail(sink: &Arc<Mutex<Vec<String>>>) -> String {
     text.trim().chars().take(200).collect()
 }
 
+/// 一批 Otter 实例的端口分配器：同一批内绝不重复，并避开已被占用的端口。
+/// `core::pick_port` 只判断“此刻能否绑定”，连续调用会返回同一个端口；
+/// 多实例并发启动时 socks 与 admin 端口都会撞车（os error 10048），因此必须由这里统一去重。
+struct PortAllocator {
+    used: std::collections::HashSet<u16>,
+}
+
+impl PortAllocator {
+    fn new() -> Self {
+        Self { used: std::collections::HashSet::new() }
+    }
+
+    fn take(&mut self, preferred: u16, tries: u16) -> u16 {
+        for p in preferred..=preferred.saturating_add(tries) {
+            if self.used.contains(&p) {
+                continue;
+            }
+            if crate::core::port_free(p) {
+                self.used.insert(p);
+                return p;
+            }
+        }
+        for p in preferred..=preferred.saturating_add(tries) {
+            if !self.used.contains(&p) {
+                self.used.insert(p);
+                return p;
+            }
+        }
+        preferred
+    }
+}
 /// otter-client 的 `import` 不看 --socks 指定的端口，永远把 admin_listen 写成固定默认值
 /// (127.0.0.1:38881)。多节点同时启动时只有第一个能绑上，其余立刻以 10048(地址已占用)退出，
 /// 界面表现为 “Otter N 启动后立即退出(退出码 1)”。OTTO 不使用 admin 接口，
-/// 因此这里关掉 admin，并写一个独占端口兜底旧版本。
-fn neutralize_admin(config: &Path) -> Result<(), String> {
+/// 因此这里关掉 admin，并写入本批独占端口兜底旧版本。
+fn neutralize_admin(config: &Path, admin_port: u16) -> Result<(), String> {
     let text = std::fs::read_to_string(config).map_err(|e| format!("读取 otter 配置失败: {e}"))?;
-    let admin_port = crate::core::pick_port(BASE_ADMIN_PORT, 400);
     let mut out = String::with_capacity(text.len() + 32);
     for line in text.lines() {
         let trimmed = line.trim_start();
@@ -247,6 +273,7 @@ fn start_one(
     link: &str,
     name: &str,
     _idx: usize,
+    _ports: &mut PortAllocator,
 ) -> Result<OtterInstance, String> {
     let socks = crate::core::pick_port(BASE_SOCKS_PORT, 400);
     let port = crate::vpn::with_android_class("com.famintt.otto.OttoOtter", |env, _, class| {
@@ -283,8 +310,10 @@ fn start_one(
     link: &str,
     name: &str,
     idx: usize,
+    ports: &mut PortAllocator,
 ) -> Result<OtterInstance, String> {
-    let socks = crate::core::pick_port(BASE_SOCKS_PORT, 400);
+    let socks = ports.take(BASE_SOCKS_PORT, 400);
+    let admin = ports.take(BASE_ADMIN_PORT, 400);
     let file = format!("client-{}.toml", idx + 1);
 
     let out = cmd(exe)
@@ -306,7 +335,7 @@ fn start_one(
         );
         return Err(format!("{name} 链接解析失败:{}", last_line(&text)));
     }
-    neutralize_admin(&dir.join(&file))?;
+    neutralize_admin(&dir.join(&file), admin)?;
 
     let mut child = cmd(exe)
         .arg("run")
@@ -488,9 +517,10 @@ fn start_all_inner(
         let exe = PathBuf::new();
         let dir = state.dir.join("otter");
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
+        let mut ports = PortAllocator::new();
         for (i, link) in want.iter().enumerate() {
-            let name = node_name(i);
-            let inst = start_one(app, state, &exe, &dir, link, &name, i)?;
+            let name = node_name(link, i);
+            let inst = start_one(app, state, &exe, &dir, link, &name, i, &mut ports)?;
             let how = if inst.pid > 0 { format!("pid={}", inst.pid) } else { "JNI".to_string() };
             state.push_log("info", format!("{name} 已启动({how})本地 SOCKS 127.0.0.1:{}", inst.port));
             state.otter.lock().unwrap().instances.push(inst);
@@ -565,6 +595,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batch_port_allocator_never_repeats_a_port() {
+        let mut ports = PortAllocator::new();
+        let mut taken = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let socks = ports.take(BASE_SOCKS_PORT, 400);
+            let admin = ports.take(BASE_ADMIN_PORT, 400);
+            assert!(taken.insert(socks), "同一批内 SOCKS 端口重复: {socks}");
+            assert!(taken.insert(admin), "同一批内 admin 端口重复: {admin}");
+        }
+        assert_eq!(taken.len(), 16);
+    }
+
+    #[test]
     fn android_rejects_multiple_nodes_before_start_but_desktop_keeps_support() {
         assert!(validate_node_count(0, true).is_ok());
         assert!(validate_node_count(1, true).is_ok());
@@ -618,17 +661,19 @@ enable_admin = true
 "#,
         )
         .unwrap();
-        neutralize_admin(&file).unwrap();
+        neutralize_admin(&file, 18300).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("enable_admin = false"), "{text}");
         assert!(!text.contains("38881"), "{text}");
+        assert!(text.contains("admin_listen = \"127.0.0.1:18300\""), "{text}");
         assert!(text.contains(r#"socks_listen = "127.0.0.1:17800""#), "{text}");
         assert!(text.contains(r#"server = "127.0.0.1:443""#), "{text}");
         // 幂等：再执行一次仍然关闭 admin
-        neutralize_admin(&file).unwrap();
+        neutralize_admin(&file, 18301).unwrap();
         let again = std::fs::read_to_string(&file).unwrap();
         assert!(again.contains("enable_admin = false"), "{again}");
         assert!(!again.contains("38881"), "{again}");
+        assert!(again.contains("127.0.0.1:18301"), "{again}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

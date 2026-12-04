@@ -4,16 +4,16 @@
 
 ![首页(浅色)](docs/home.png)
 
-> **OTTO 1.6.2**：修复 Otter 节点延迟测试——多个 Otter 实例同时启动时 admin 端口冲突，界面显示 Otter N 启动后立即退出(退出码 1)；安装/升级前自动关闭正在运行的实例，避免 无法卸载!；安装时清理目录里残留的 Portable 标记。Windows 提供安装版和 Portable 便携版，包含 1.6.0 的常见订阅解析及代理组节点选择修复。基于 mihomo v1.19.34，支持该内核已实现的全部 Clash 出站协议，Windows 另带 Otter v0.2.6 桥接。macOS 当前仅支持 mihomo；Android 使用 mihomo 与 Otter JNI。
+> **OTTO 1.6.3**：Otter 节点名直接取自订阅 `otter://` 链接的 `#片段`（不再是 `Otter N`），并修掉同批多实例端口重复导致的批量超时；1.6.2 的安装/升级前自动关闭旧实例、清理 Portable 残留标记继续生效。Windows 提供安装版和 Portable 便携版，包含 1.6.0 的常见订阅解析及代理组节点选择修复。基于 mihomo v1.19.34，支持该内核已实现的全部 Clash 出站协议，Windows 另带 Otter v0.2.6 桥接。macOS 当前仅支持 mihomo；Android 使用 mihomo 与 Otter JNI。
 
 ## 下载安装
 
-下载已发布版本请到 [Releases](https://github.com/famintt/OTTO/releases)。1.6.2 的 Windows 构建提供以下两种形式；本地产物和实际发布状态以发布记录为准：
+下载已发布版本请到 [Releases](https://github.com/famintt/OTTO/releases)。1.6.3 的 Windows 构建提供以下两种形式；本地产物和实际发布状态以发布记录为准：
 
 | 平台 | 资产 | 说明 |
 | --- | --- | --- |
-| Windows 10/11 x64 安装版 | `OTTO_1.6.2_x64-setup.exe` | 全新安装默认 `D:\Program Files\OTTO`；已有安装保留原位置，支持原位升级；TUN 需要管理员权限 |
-| Windows 10/11 x64 Portable | `OTTO_1.6.2_x64-portable.zip` | 解压到可写目录，运行 `OTTO.exe`；自带两个内核，数据存放在程序旁 `data/` |
+| Windows 10/11 x64 安装版 | `OTTO_1.6.3_x64-setup.exe` | 全新安装默认 `D:\Program Files\OTTO`；已有安装保留原位置，支持原位升级；TUN 需要管理员权限 |
+| Windows 10/11 x64 Portable | `OTTO_1.6.3_x64-portable.zip` | 解压到可写目录，运行 `OTTO.exe`；自带两个内核，数据存放在程序旁 `data/` |
 | macOS 11+ (Apple Silicon / Intel) | 历史 DMG / 对应架构自行构建 | 仅 mihomo；未做 Apple 公证；本次 Windows 验证不能替代 macOS 验收 |
 | Android 8.0+ arm64 | 历史 APK / ARM64 自行构建 | VPN 与升级兼容性仍需真机验收；Android 当前仅支持单个 Otter 节点 |
 
