@@ -32,3 +32,10 @@
 - 未在真实订阅上做端到端网络验收：节点可用性取决于服务端，界面延迟值只反映本机到本地 SOCKS 的连通性。
 - 未补充项目与 Otter 上游许可证、可复现构建与平台签名证据，候选包 gate 仍按未满足处理。
 - macOS / Android 未重新验收；本轮只改 Windows 桌面 Otter 多实例路径与共用命名。
+
+## 本机实测（2026-12-04）
+
+- **升级安装**：在本机 1.6.2 安装版（`D:\Program Files\OTTO`，进程 PID 45552 正在运行）上直接运行 `OTTO_1.6.3_x64-setup.exe /S`。安装器新加的 `OttoStopRunningApp` 先礼貌关闭、超时才强制结束，安装完成后 `tasklist` 已无 OTTO 进程，未再出现「无法卸载!」。
+- **安装结果**：注册表 `DisplayVersion = 1.6.3`，`InstallLocation` 仍为 `D:\Program Files\OTTO`，目录内 `portable.flag` 不存在（未被当成便携版），`OTTO.exe` 5,286,400 字节；`%APPDATA%\OTTO\state.json` 仍为 65,881 字节，订阅与设置完好。
+- **随包客户端并发**：用安装目录里的 `otter-client.exe` 对订阅里真实的 18 条 `otter://` 链接做离线复现（导入 + 批次唯一端口 + 关闭 admin）：18 条全部导入成功、admin 端口 18/18 唯一、12 秒后 18/18 存活且 SOCKS 全部可连、无退出记录。
+- **未覆盖**：节点名在界面上的最终显示需要启动内核后由配置渲染体现；本轮通过单元测试（`otter_node_names_come_from_the_uri_fragment`）与预览同一函数覆盖，未做真实点击验收。
