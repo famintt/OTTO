@@ -3,57 +3,34 @@
 ; silent mode, in which .onGUIInit is never called.
 !ifndef OTTO_INSTALLER_HOOKS_INCLUDED
 !define OTTO_INSTALLER_HOOKS_INCLUDED
+!define OTTO_REINSTALL_PAGE "${__FILEDIR__}\reinstall.nsh"
 
 !define MUI_CUSTOMFUNCTION_GUIINIT OttoInitializeInstallDir
 Var OttoInstallDirInitialized
 Var OttoPreviousDir
 Var OttoMigrationExitCode
+Var OttoUninstallFailed
 
-; 安装路径一直是黑盒,这里把关键变量写进 $TEMP\OTTO-install.log,
-; 便于在用户机器上复核 $INSTDIR / 注册表记录 / 命令行参数的取值。
-Function OttoLogStage
-  Push $0
-  Push $9
-  FileOpen $0 "$TEMP\OTTO-install.log" a
-  FileWrite $0 "stage=$9 dir=[$INSTDIR] prev=[$OttoPreviousDir] cmd=[$CmdLineInstallDir] init=[$OttoInstallDirInitialized]$\r$\n"
-  FileClose $0
-  Pop $9
-  Pop $0
-FunctionEnd
-; 应用关窗只会收进托盘(WM_CLOSE 不退出),所以先礼貌结束进程树,再无条件强制结束;
-; 主程序被强杀后它拉起的 otter-client.exe / mihomo.exe 会变成孤儿进程,继续占用
-; 安装目录里的可执行文件,安装器就会报"无法打开要写入的文件"。因此这里连子进程一起清理。
+; Only application/core processes belonging to this installation may be stopped.
+; An in-place uninstaller is in the same directory, so never kill by path alone.
+!define OTTO_PROCESS_HELPER "${__FILEDIR__}\stop-processes.ps1"
 !macro OttoStopRunningAppBody
   Push $0
   Push $1
-  Push $2
-  nsExec::ExecToStack 'taskkill /IM OTTO.exe /T'
-  Pop $0
-  Pop $1
-  Sleep 600
-  StrCpy $2 0
-  ${Do}
-    nsExec::ExecToStack 'taskkill /IM OTTO.exe /F /T'
+  ${If} $INSTDIR != ""
+    InitPluginsDir
+    File /oname=$PLUGINSDIR\otto-stop-processes.ps1 "${OTTO_PROCESS_HELPER}"
+    System::Call 'kernel32::GetCurrentProcessId() i .r0'
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\otto-stop-processes.ps1" -InstallDir "$INSTDIR" -CallerPid $0'
     Pop $0
     Pop $1
-    ; otter-client.exe 是 OTTO 专有名字,可以直接按名结束。
-    nsExec::ExecToStack 'taskkill /IM otter-client.exe /F /T'
-    Pop $0
-    Pop $1
-    ; mihomo.exe 可能与其它代理软件重名,只结束路径在安装目录内的实例。
-    ${If} $INSTDIR != ""
-      FileOpen $1 "$TEMP\OTTO-stop-install.ps1" w
-      FileWrite $1 "Get-CimInstance Win32_Process | Where-Object ExecutablePath -like '$INSTDIR\*' | Invoke-CimMethod -MethodName Terminate -ErrorAction SilentlyContinue | Out-Null$\r$\n"
-      FileClose $1
-      DetailPrint "Stopping leftover processes in $INSTDIR"
-      nsExec::ExecToStack 'powershell -NoProfile -ExecutionPolicy Bypass -File "$TEMP\OTTO-stop-install.ps1"'
-      Pop $0
-      Pop $1
+    ${If} $0 != 0
+      DetailPrint "OTTO process cleanup failed ($0): $1"
+      MessageBox MB_ICONSTOP|MB_OK "无法关闭 OTTO 进程。请退出 OTTO 后重试；如果 OTTO 以管理员身份运行，请以相同权限运行安装程序。" /SD IDOK
+      SetErrorLevel 1
+      Abort
     ${EndIf}
-    Sleep 500
-    IntOp $2 $2 + 1
-  ${LoopWhile} $2 < 3
-  Pop $2
+  ${EndIf}
   Pop $1
   Pop $0
 !macroend
@@ -70,6 +47,64 @@ FunctionEnd
 ; Tauri includes this file before it declares its variables/constants. Define
 ; functions in this supported, top-level hook so CmdLineInstallDir is available.
 !macro NSIS_HOOK_PREFINISHPAGE
+Function OttoLogStage
+  Push $0
+  FileOpen $0 "$TEMP\OTTO-install.log" a
+  FileSeek $0 0 END
+  FileWrite $0 "stage=$R9 dir=[$INSTDIR] prev=[$OttoPreviousDir] cmd=[$CmdLineInstallDir] init=[$OttoInstallDirInitialized]$\r$\n"
+  FileClose $0
+  Pop $0
+FunctionEnd
+
+; Legacy OTTO uninstallers terminate every process inside their install path.
+; Execute a temporary copy outside that path, retaining the final _?= argument
+; so ExecWait waits for the real uninstaller. /UPDATE preserves data/autostart.
+Function OttoRunPreviousUninstaller
+  StrCpy $OttoMigrationExitCode -1
+  StrCpy $OttoUninstallFailed 0
+  ; Legacy cleanup would also terminate a setup EXE launched inside that path.
+  Push $0
+  Push $1
+  GetFullPathName $0 "$OttoPreviousDir"
+  StrCpy $1 "$0" 1 -1
+  ${If} $1 != "\"
+    StrCpy $0 "$0\"
+  ${EndIf}
+  StrLen $1 $0
+  StrCpy $1 "$EXEPATH" $1
+  ${If} $1 == $0
+    StrCpy $OttoUninstallFailed 1
+  ${EndIf}
+  Pop $1
+  Pop $0
+  ${If} $OttoUninstallFailed != 0
+    StrCpy $R9 "PREVIOUS-UNINSTALL blocked: setup is inside the legacy install directory"
+    Call OttoLogStage
+    MessageBox MB_ICONSTOP|MB_OK "请将安装包移到下载目录后重新运行。旧版卸载器会结束旧安装目录内的所有程序。" /SD IDOK
+    SetErrors
+    Return
+  ${EndIf}
+  InitPluginsDir
+  ClearErrors
+  CopyFiles /SILENT "$OttoPreviousDir\uninstall.exe" "$PLUGINSDIR\otto-previous-uninstall.exe"
+  ${If} ${Errors}
+    StrCpy $OttoUninstallFailed 1
+  ${Else}
+    ClearErrors
+    ExecWait '"$PLUGINSDIR\otto-previous-uninstall.exe" /S /UPDATE _?=$OttoPreviousDir' $OttoMigrationExitCode
+    ${If} ${Errors}
+      StrCpy $OttoUninstallFailed 1
+    ${EndIf}
+    Delete "$PLUGINSDIR\otto-previous-uninstall.exe"
+  ${EndIf}
+  StrCpy $R9 "PREVIOUS-UNINSTALL exit=$OttoMigrationExitCode launch-error=$OttoUninstallFailed"
+  Call OttoLogStage
+  ClearErrors
+  ${If} $OttoUninstallFailed != 0
+    SetErrors
+  ${EndIf}
+FunctionEnd
+
 Function OttoInitializeInstallDir
   StrCpy $OttoInstallDirInitialized 1
   StrCpy $R9 "GUIINIT"
@@ -122,8 +157,7 @@ Function OttoMigrateInstallLocation
   ; the remainder are interpreted as part of the old installation directory.
   ${If} ${FileExists} "$OttoPreviousDir\uninstall.exe"
     DetailPrint "Moving OTTO from $OttoPreviousDir to $INSTDIR"
-    ClearErrors
-    ExecWait '"$OttoPreviousDir\uninstall.exe" /S /UPDATE _?=$OttoPreviousDir' $OttoMigrationExitCode
+    Call OttoRunPreviousUninstaller
     ${If} ${Errors}
       StrCpy $OttoMigrationExitCode -1
     ${EndIf}
@@ -133,7 +167,7 @@ Function OttoMigrateInstallLocation
       SetErrorLevel 1
       Abort
     ${EndIf}
-    ; _?= runs the uninstaller in place. Only remove the uninstaller itself;
+    ; Remove the original uninstaller after its temporary copy exits;
     ; RMDir is deliberately non-recursive and leaves unrelated user files.
     Delete "$OttoPreviousDir\uninstall.exe"
     RMDir "$OttoPreviousDir"

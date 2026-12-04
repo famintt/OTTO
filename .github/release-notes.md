@@ -1,39 +1,25 @@
-# OTTO 1.6.6
+# OTTO 1.6.8
 
-安装器覆盖安装修复版：不再出现「无法打开要写入的文件」，也不再被「无法卸载」卡住。
+修掉 Windows 安装器选择“安装前卸载”后报“无法卸载”，并让安卓端的延迟测试和 Otter 节点真正可用。
 
-## 修复
+## Windows 安装器
 
-- **「无法打开要写入的文件」**：根因不是安装目录为空，而是残留进程锁住了要覆盖的 exe。应用被强制结束后（安装器自己也会强杀它），它拉起的 otter-client.exe、mihomo.exe 会变成孤儿进程继续运行。1.6.6 在写文件前依次：礼貌结束 OTTO.exe → 强制结束 OTTO.exe 进程树 → 按名结束 OTTO 专有的 otter-client.exe → 用 powershell 的 WMI 查询按可执行文件路径结束安装目录内所有残留进程（32 位 PowerShell 读不到 Get-Process 的 Path，因此必须走 CIM），重复三轮。
-- **「无法卸载」**：上次安装被这样打断时目录里没有 uninstall.exe，注册表却仍写着「已安装」，「已安装」页选卸载必然失败。1.6.6 发现登记目录缺少 uninstall.exe 时删除该卸载登记，安装器跳过该页直接就地覆盖安装（安装目录仍按注册表记录，不回退默认路径）。
-- 不按名强杀 mihomo.exe：它可能与其它代理软件重名，只结束路径位于安装目录内的实例，避免误杀。
-- 保留 1.6.5 的空目录兜底、%TEMP%\OTTO-install.log 诊断日志、-otter 节点命名，以及 1.6.3 的端口唯一分配与 1.6.4 的钩子接线。
+- 旧卸载钩子会按安装目录结束进程，而原地运行旧卸载器（_?=旧目录）时它把卸载器自己也结束了，于是卸载在删除程序前中止。现在把旧卸载器复制到临时目录再同步执行，并同时检查退出码与旧程序残留。
+- 进程清理改为独立的 PowerShell 脚本，按完整目录前缀加 OTTO.exe / otter-client.exe / mihomo.exe 白名单结束进程，排除调用者和脚本自身，终止前复核 PID 与路径；清理失败则安装/卸载中止而不是留下半套文件。
+- 安装包放在旧安装目录内时先提示移到下载目录，避免旧钩子结束父安装器；注册表路径含引号也能回退。
+- 维护页面使用项目自有模板（固定 Tauri CLI 2.13.0），升级与同版本选择保持原有含义。
 
-## 平台与 Otter 协议支持
+## Android
 
-| 平台 | 本次发布 | Otter 协议 |
-| --- | --- | --- |
-| Windows 10/11 x64 | 安装版 + 便携版（已实机验证） | 支持多节点：随包 `otter-client.exe` 子进程开出本地 SOCKS5，再并入 mihomo 代理组 |
-| Android 8.0+ arm64 | 未附 APK，仅源码可构建；未做真机验收 | 支持，但**仅单个 Otter 节点**；用官方 JNI `libotter_android.so` 在进程内启动，测延迟前需先启动主内核 |
-| macOS 11+ | 未附产物（CI 可构建，无 Otter 资源） | **不支持**：只有 mihomo，含 Otter 的配置会明确报错而不是静默失败 |
-| iOS | 仅代码骨架，无产物 | 不支持 |
+- 延迟测试不再整批失败：没启动内核时用私有临时内核测非 Otter 节点，Otter 节点提示“需要先启动内核才能测速”，只测其余节点。
+- 补上 Otter JNI 桥缺失的 isActive 方法。此前启动校验必然失败并报“Otter JNI 没有持有所请求的 SOCKS 端口”，安卓内核从未真正起来过。
+- 启动内核时只启用一个 Otter 节点：优先“节点选择”里选中的那个，否则第一个；其余节点仍列在分组里但本机不可用，日志页会写明启用了哪个。
 
-> 也就是说，Otter 协议目前只在 Windows 上完整可用，Android 受限（单节点、未真机验证），macOS / iOS 不支持。
+## 下载与验证范围
 
-## 下载
+- OTTO_1.6.8_x64-setup.exe：安装版，升级继续使用原数据目录。
+- OTTO_1.6.8_android-arm64.apk / OTTO_1.6.8_android-universal.apk：本地签名，仅供自用安装。
 
-- OTTO_1.6.6_x64-setup.exe — Windows 10/11 x64 安装版，全新安装默认 D:\Program Files\OTTO，已有安装保留原位置升级；安装前结束运行中的实例与其残留子进程。
-- OTTO_1.6.6_x64-portable.zip — Windows 10/11 x64 便携版，解压到可写目录运行 OTTO.exe，数据存放在程序旁 data/。
-- OTTO_1.6.6-source.zip — 与标签一致的源码快照，配合 source-to-package.json 使用。
-- SHA256SUMS.txt — 校验和。
+Windows TUN 仍需以管理员身份运行；普通系统代理和测速不需要。保留 mihomo v1.19.34 / Otter v0.2.6。
 
-## 验收
-
-- 原生测试 79 项（含 8 项真实 mihomo 延迟并发测试）、前端 54 项、打包脚本 22 项、安装器钩子 14 项（含真实 makensis 编译安装与卸载脚本）全部通过；clippy correctness/suspicious 无告警。
-- 实机复现：安装目录里保留一个正在运行的 mihomo.exe 并删除 uninstall.exe（模拟上次安装中断），再运行 1.6.6 静默安装，退出码 0，程序与注册表均为 1.6.6，uninstall.exe 重新生成，锁文件的进程被安装器结束。
-- Portable 包在含空格路径下启动验证通过：版本 1.6.6.0、数据写在程序旁、默认不启用系统代理/TUN/自启、已安装的 AppData 未被改动。
-- 未在此机器验证：杀软拦截、非管理员安装、以及用户机上真实 1.5.0 残留注册表的迁移。
-
-## 数据
-
-升级不会动 %APPDATA%\OTTO\state.json（或 Portable 的 data\state.json）；安装目录里的 data/、legal/ 不会被删除。
+自动化：Rust 库测试 89/89，前端 69/69，Python 打包 22/22，Windows 安装器隔离回归 11/11。未做真机验证：安装器实测之外的 Windows 升级、安卓 VPN 授权与 TUN、Otter 实际连通性。此次改动和本地验收不代表已经上传 GitHub Release；详见 [Windows 1.6.8 验收](../docs/VALIDATION-1.6.8.md) 与 [1.6.7 验收](../docs/VALIDATION-1.6.7.md)。

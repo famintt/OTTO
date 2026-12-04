@@ -133,6 +133,21 @@ describe("home runtime and delay UI", () => {
     expect(api.coreRestart).not.toHaveBeenCalled();
   });
 
+  it("allows disabling saved TUN after startup failed without starting the core", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.settingsGet).mockResolvedValue(savedSettings({ tun: true }));
+    vi.mocked(api.settingsSet).mockImplementation(async (draft) => ({ ...draft, revision: 8 }));
+    render(<Home status={{ ...status, running: false, error: "TUN 需要管理员权限" }} mode="rule" onMode={vi.fn()} />);
+    const toggle = screen.getByRole("button", { name: "TUN 设置" });
+    await waitFor(() => expect(toggle.getAttribute("aria-pressed")).toBe("true"));
+    expect((toggle as HTMLButtonElement).disabled).toBe(false);
+    await user.click(toggle);
+    await waitFor(() => expect(toggle.getAttribute("aria-pressed")).toBe("false"));
+    expect(api.settingsSet).toHaveBeenCalledWith(expect.objectContaining({ tun: false, revision: 7 }));
+    expect(api.coreStart).not.toHaveBeenCalled();
+    expect(api.coreRestart).not.toHaveBeenCalled();
+  });
+
   it("allows releasing system proxy ownership after the core stops", async () => {
     const user = userEvent.setup();
     vi.mocked(api.settingsGet).mockResolvedValue(savedSettings({ sys_proxy: true }));

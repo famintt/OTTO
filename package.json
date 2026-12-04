@@ -1,7 +1,7 @@
 {
   "name": "otto",
   "private": true,
-  "version": "1.6.6",
+  "version": "1.6.8",
   "type": "module",
   "pnpm": {
     "onlyBuiltDependencies": ["esbuild"]
@@ -19,7 +19,7 @@
     "@tauri-apps/api": "^2.1.1"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.1.0",
+    "@tauri-apps/cli": "2.13.0",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.3",

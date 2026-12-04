@@ -186,7 +186,9 @@ class InstallerHookTests(unittest.TestCase):
         self.assertEqual(nsis.get("installerHooks"), "windows/installer-hooks.nsh")
         self.assertTrue((project / "src-tauri" / nsis["installerHooks"]).is_file())
         hooks = (project / "src-tauri/windows/installer-hooks.nsh").read_text(encoding="utf-8")
-        for needle in ("Function OttoStopRunningApp", "NSIS_HOOK_PREUNINSTALL", "taskkill /IM OTTO.exe /F /T", "NSIS_HOOK_PREINSTALL"):
+        self.assertEqual(nsis.get("template"), "windows/installer.nsi")
+        self.assertTrue((project / "src-tauri" / nsis["template"]).is_file())
+        for needle in ("Function OttoStopRunningApp", "NSIS_HOOK_PREUNINSTALL", "NSIS_HOOK_PREINSTALL"):
             self.assertIn(needle, hooks)
 
     def test_uninstall_hook_compiles_into_an_uninstaller(self):
@@ -239,9 +241,8 @@ class InstallerHookTests(unittest.TestCase):
         # 安装器就会报"无法打开要写入的文件";上次安装中断时残留的卸载登记
         # 又会让"已安装"页的卸载必然得到"无法卸载"。
         hooks = (Path(__file__).resolve().parent.parent / "src-tauri/windows/installer-hooks.nsh").read_text(encoding="utf-8")
-        self.assertIn("taskkill /IM otter-client.exe /F /T", hooks)
-        self.assertIn("Where-Object ExecutablePath -like '$INSTDIR", hooks)
-        self.assertIn("Invoke-CimMethod -MethodName Terminate", hooks)
+        self.assertTrue((Path(__file__).resolve().parent.parent / "src-tauri/windows/stop-processes.ps1").is_file())
+        self.assertNotIn("taskkill /IM", hooks)
         self.assertIn('DeleteRegKey SHCTX "${UNINSTKEY}"', hooks)
         self.assertIn("Call un.OttoStopRunningApp", hooks)
         self.assertNotIn("taskkill /IM mihomo.exe", hooks)

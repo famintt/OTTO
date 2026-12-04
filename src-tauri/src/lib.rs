@@ -8,9 +8,12 @@ mod otter;
 #[cfg(target_os = "android")]
 mod otter_android;
 mod proxy;
+#[cfg(all(test, windows))]
+mod routing_tests;
 mod state;
 pub mod storage;
 mod sysproxy;
+mod tun;
 mod vpn;
 
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -87,6 +90,7 @@ fn apply_configuration(
 ) -> Result<Settings, String> {
     let old = state.settings();
     let wanted = storage::next_settings(&old, wanted)?;
+    if wanted.tun && !old.tun { core::preflight_tun(true)?; }
     if wanted.active_profile != 0 && !profiles.iter().any(|profile| profile.id == wanted.active_profile) {
         return Err("选中的配置不存在".into());
     }

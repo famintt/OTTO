@@ -117,7 +117,9 @@ export default function Home(props: { status: CoreStatus | null; mode: Mode; onM
       if (request !== delayRequest.current) return;
       const tested = results.find((n) => n.group === target.group && n.name === target.name);
       setDelay({
-        label: !tested ? "当前节点无测试结果" : tested.delay == null ? "测试超时" : tested.delay + " ms",
+        label: !tested
+          ? (target.kind.toLowerCase() === "socks5" ? "Otter 节点需先启动内核" : "当前节点无测试结果")
+          : tested.delay == null ? "测试超时" : tested.delay + " ms",
         target: target.group + " · " + target.name,
       });
     } catch (e) {
@@ -171,13 +173,13 @@ export default function Home(props: { status: CoreStatus | null; mode: Mode; onM
               <div className="hint">
                 {isAndroid
                   ? vpnActive ? "VPN 服务已建立" : tun ? "VPN 未建立（设置已启用）" : "VPN 未建立"
-                  : isMobile ? "此平台的 VPN 支持尚未验证" : tun ? "TUN 设置已启用（需管理员）" : "TUN 设置已关闭"}
+                  : isMobile ? "此平台的 VPN 支持尚未验证" : tun ? running ? "TUN 已启用" : "TUN 设置已启用，启动时建立" : "TUN 设置已关闭（Windows 启用需管理员）"}
               </div>
             </div>
             <Toggle
               label="TUN 设置"
               on={tun}
-              disabled={controlsBusy || !settingsLoaded || !running || (isMobile && !isAndroid)}
+              disabled={controlsBusy || !settingsLoaded || (isMobile && !isAndroid)}
               onChange={(v) => void change("tun", v)}
             />
           </div>

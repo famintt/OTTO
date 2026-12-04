@@ -4,18 +4,18 @@
 
 ![首页(浅色)](docs/home.png)
 
-> **OTTO 1.6.6**：安装器修复「无法打开要写入的文件」。根因是应用被强制结束后，它拉起的 otter-client.exe / mihomo.exe 变成孤儿进程，继续锁住安装目录里的可执行文件；安装器随即写文件失败，而上次中断的安装又会让「已安装」页的卸载变成「无法卸载」。1.6.6 在写文件前按名结束 otter-client.exe、按路径结束安装目录内的其余进程（mihomo.exe 可能与其它代理软件重名，不按名强杀），并在登记目录缺少 uninstall.exe 时清掉残留卸载登记、跳过「已安装」页直接就地覆盖安装。同版本保留 1.6.5 的 -otter 节点命名与安装目录兜底。Windows 提供安装版和 Portable 便携版，包含 1.6.0 的常见订阅解析及代理组节点选择修复。基于 mihomo v1.19.34，支持该内核已实现的全部 Clash 出站协议，Windows 另带 Otter v0.2.6 桥接。macOS 当前仅支持 mihomo；Android 使用 mihomo 与 Otter JNI。
+> **OTTO 1.6.8（Windows 安装器修复）**：修复选择“安装前卸载”时旧卸载器结束自身、遗留旧程序而报“无法卸载”的问题。旧卸载器从独立临时目录运行并同步等待，升级保留订阅和设置；后续卸载只清理本安装目录内的 OTTO 与内核进程。保留 1.6.7 的 TUN、节点选择和测速修复，Portable 继续使用 1.6.7。安卓同期修复：内核停止时延迟测试只跳过 Otter 节点而不再整批失败，启动内核时只启用一个 Otter 节点，并补上 Otter JNI 缺失的 isActive 校验。基于 mihomo v1.19.34，Windows 另带 Otter v0.2.6 桥接；macOS 当前仅支持 mihomo，Android 使用 mihomo 与 Otter JNI。验证范围见 [安装器验收记录](docs/VALIDATION-1.6.8.md) 与 [1.6.7 功能验收记录](docs/VALIDATION-1.6.7.md)。
 
 ## 下载安装
 
-下载已发布版本请到 [Releases](https://github.com/famintt/OTTO/releases)。1.6.6 的 Windows 构建提供以下两种形式；本地产物和实际发布状态以发布记录为准：
+下载已发布版本请到 [Releases](https://github.com/famintt/OTTO/releases)。本地 Windows 构建包含 1.6.8 安装版与 1.6.7 Portable；本地产物和实际发布状态以发布记录为准：
 
 | 平台 | 资产 | 说明 |
 | --- | --- | --- |
-| Windows 10/11 x64 安装版 | `OTTO_1.6.6_x64-setup.exe` | 全新安装默认 `D:\Program Files\OTTO`；已有安装保留原位置，安装前自动结束运行中的实例；TUN 需要管理员权限 |
-| Windows 10/11 x64 Portable | `OTTO_1.6.6_x64-portable.zip` | 解压到可写目录，运行 `OTTO.exe`；自带两个内核，数据存放在程序旁 `data/` |
+| Windows 10/11 x64 安装版 | `OTTO_1.6.8_x64-setup.exe` | 全新安装默认 `D:\Program Files\OTTO`；已有安装保留原位置，安装前自动结束运行中的实例；TUN 需要管理员权限 |
+| Windows 10/11 x64 Portable | `OTTO_1.6.7_x64-portable.zip` | 解压到可写目录，运行 `OTTO.exe`；自带两个内核，数据存放在程序旁 `data/` |
 | macOS 11+ (Apple Silicon / Intel) | 历史 DMG / 对应架构自行构建 | 仅 mihomo；未做 Apple 公证；本次 Windows 验证不能替代 macOS 验收 |
-| Android 8.0+ arm64 | 历史 APK / ARM64 自行构建 | VPN 与升级兼容性仍需真机验收；Android 当前仅支持单个 Otter 节点 |
+| Android 8.0+ arm64 | `OTTO_1.6.8_android-arm64.apk`（另有 universal 包） | 已在 MuMu 模拟器验证安装、启动内核与 32 节点延迟测试；VPN 与真机仍需验收，Android 一次只启用一个 Otter 节点 |
 
 安装器允许自定义路径。没有 D 盘时回退到当前用户可写的安装位置；`D:\Program Files` 受权限保护时请选择可写目录或以管理员身份安装。安装版继续使用 `%APPDATA%\OTTO`，升级保留订阅和设置。Portable 须完整解压，保留 `portable.flag`、两个核心和 `legal/`；首次使用不会自动复制安装版数据，迁移方法见下方「数据位置」。
 

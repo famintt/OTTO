@@ -343,12 +343,23 @@ pub async fn test(
     let revision = settings.revision;
     let operation = async {
         let mut worker = if session.is_none() {
-            let profile = profile.ok_or("请先在订阅页导入并启用一份含节点的订阅")?;
+            let mut profile = profile.ok_or("请先在订阅页导入并启用一份含节点的订阅")?;
             if !crate::proxy::preview_nodes(&settings, &profile)?
                 .iter()
                 .any(is_leaf)
             {
                 return Err("当前订阅没有可测速的节点".into());
+            }
+            // Android 的 JNI 桥只持有一个全局 Otter 句柄,私有测速进程无法再起 Otter。
+            // 这种情况跳过 Otter 出口,把其余节点测完,而不是整批失败。
+            if cfg!(target_os = "android") && !profile.otter_links.is_empty() {
+                profile.otter_links.clear();
+                if !crate::proxy::preview_nodes(&settings, &profile)?
+                    .iter()
+                    .any(is_leaf)
+                {
+                    return Err("Android 上 Otter 节点需要先启动内核才能测速:请先点“启动内核”,再测试延迟".into());
+                }
             }
             let (app, work, exe, settings) = (
                 app.cloned(),

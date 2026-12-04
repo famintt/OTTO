@@ -2,6 +2,39 @@
 
 OTTO 1.6.0 在 `OTTO_v1.5.0`（`6ce9ddc9db132a4986dd4bf94266375f7db90a5d`）及 2026-12-04 审计改进基础上，增加 Windows Portable、更新安装默认目录、修复 URI 订阅和离线节点选择。1.6.1 在此基础上修复停机延迟测试：独立内核探测、并发与请求失效检查，不接管系统代理或 TUN。已推送的 1.6.0 标签保持不变。工程检查、实际安装验收和 GitHub 发布分别记录；清单缺失的上游信任、签名及许可证证据仍保留为待补项。
 
+## Android APK
+
+1.6.7 的 APK 在本机（Windows）用下列工具链构建，产物只放在 \`release-candidate/android-1.6.7/\`，不随 Windows 包发布。
+
+必需工具：
+
+- JDK 17（\`JAVA_HOME\`）；Android SDK：cmdline-tools 12.0、platform-tools 37.0.3、platforms \`android-37.0\`/\`android-37.2\`、build-tools 37.0.0、NDK \`29.0.14206865\`（\`NDK_HOME\` 与 \`ANDROID_NDK_HOME\` 指向同一目录）
+- Rust 目标 \`aarch64-linux-android\`、\`x86_64-linux-android\`；\`cargo install cargo-ndk --locked\`（4.1.2）
+- \`sdkmanager --licenses\` 必须先接受，否则安装命令会静默挂住；本机是直接写入 \`<sdk>/licenses/android-sdk-license\`
+
+内核库不必重建：\`src-tauri/gen/android/app/src/main/jniLibs/{arm64-v8a,x86_64}\` 已有 \`libmihomo.so\` 与 \`libotter_android.so\`。\`scripts/build_android_cores.sh\` 只支持 Linux/macOS（要求原生 \`~/work\` 检出、NDK 主机标签 \`linux-x86_64\`/\`darwin-x86_64\`），在 Windows 上不适用。
+
+\`\`\`sh
+export JAVA_HOME="C:/Program Files/Microsoft/jdk-17.0.21.103-hotspot"
+export ANDROID_HOME=D:/android-sdk ANDROID_SDK_ROOT=D:/android-sdk
+export NDK_HOME=D:/android-sdk/ndk/29.0.14206865 ANDROID_NDK_HOME="$NDK_HOME"
+
+# 通用包（arm64-v8a + x86/x86_64），供模拟器
+npx --no-install tauri android build --apk
+
+# 手机专用包（只含 arm64-v8a，54 MB）
+npx --no-install tauri android build --apk --target aarch64
+
+# 产物是未签名包：app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
+/d/android-sdk/build-tools/37.0.0/apksigner.bat sign \
+  --ks release-candidate/android-1.6.7/otto-release.jks --ks-pass pass:<口令> \
+  --ks-key-alias otto --key-pass pass:<口令> \
+  --out OTTO_<版本>_android-arm64.apk app-universal-release-unsigned.apk
+/d/android-sdk/build-tools/37.0.0/apksigner.bat verify OTTO_<版本>_android-arm64.apk
+\`\`\`
+
+签名密钥是本机生成的（\`otto-release.jks\`，别名 \`otto\`，口令见 \`使用说明-1.6.7-android.txt\`），只用于自用安装；换密钥后旧包无法覆盖升级。已验收：编译、apksigner 验签、包名/版本、ABI 与三个原生库齐全。未验收：没有真机或模拟器，安装与运行、VPN 授权、TUN、Otter 单节点连通性都没有在 Android 上实测。
+
 ## 日常检查
 
 PR / main push 运行 `.github/workflows/quality.yml`：冻结前端依赖、TypeScript、前端回归、前端生产构建、三平台合并后的生产 CSP、发布失败路径、Linux bash / shellcheck，以及实际生产源码的纯 Rust 测试和 clippy 正确性检查。`core-tests` 直接引入生产模块，避开 Tauri 的外部资源构建步骤；它不启动 mihomo/Otter，也不修改系统代理。Windows 还编译实际系统代理适配器，其测试使用内存后端。

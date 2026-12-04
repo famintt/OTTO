@@ -166,7 +166,11 @@ fn candidate(state: &AppState, settings: &crate::model::Settings) -> Result<Prep
     candidate_from_profiles(state, settings, &profiles)
 }
 
+/// Read-only Windows privilege preflight, also used before persisting a stopped TUN setting.
+pub fn preflight_tun(enabled: bool) -> Result<(), String> { crate::tun::preflight(enabled) }
+
 fn candidate_from_profiles(state: &AppState, settings: &crate::model::Settings, profiles: &[crate::model::Profile]) -> Result<PreparedConfig, String> {
+    preflight_tun(settings.tun)?;
     let expected_generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
     let profile = profiles.iter().find(|profile| profile.id == settings.active_profile).cloned();
     if settings.active_profile != 0 && profile.is_none() {
@@ -368,6 +372,8 @@ pub fn restart_prepared(app: &AppHandle, state: &AppState, prepared: PreparedCon
 }
 
 fn restart_prepared_with_intent(app: &AppHandle, state: &AppState, prepared: PreparedConfig, generation: u64) -> Result<CoreStatus, String> {
+    // Recheck a prepared candidate before releasing the running core and its routes.
+    preflight_tun(prepared.settings.tun)?;
     let result = {
         let _lifecycle = state.lifecycle.lock().unwrap();
         (|| {
@@ -421,20 +427,63 @@ fn start_prepared_locked(app: &AppHandle, state: &AppState, generation: u64, pre
     let mut resources = StartupGuard { state, child: None, vpn_requested: false, proxy_touched: false, otter_touched: false, committed: false };
     let exe = require_core(state)?;
     let PreparedConfig { settings: mut eff, nodes, clash, otter_links, .. } = prepared;
+    preflight_tun(eff.tun)?;
+    let verify_tun = cfg!(windows) && eff.tun;
+    let requested_log_level = eff.log_level.clone();
+    eff.log_level = crate::tun::startup_log_level(&requested_log_level, verify_tun).to_string();
+    // Android 的 JNI 桥只持有一个全局 Otter 句柄,只启用当前选中的那个节点;
+    // 其余节点仍留在配置里但指向一个没有监听者的端口,名称与分组因此保持稳定。
+    let wanted_links = if cfg!(target_os = "android") && otter_links.len() > 1 {
+        let selected = eff.proxy_selections.get(&eff.active_profile).cloned();
+        let index = selected
+            .as_deref()
+            .and_then(|name| {
+                otter_links
+                    .iter()
+                    .enumerate()
+                    .position(|(i, link)| crate::proxy::otter_display_name(link, i) == name)
+            })
+            .unwrap_or(0);
+        let name = crate::proxy::otter_display_name(&otter_links[index], index);
+        state.push_log(
+            "info",
+            format!("Android 只启用一个 Otter 节点:{name}(其余 {} 个节点需在其他端使用)", otter_links.len() - 1),
+        );
+        vec![otter_links[index].clone()]
+    } else {
+        otter_links.clone()
+    };
     if !otter_links.is_empty() {
         resources.otter_touched = true;
         let current = crate::otter::status_of(state);
-        let same_links = state.otter.lock().unwrap().links == otter_links;
-        if !same_links || !current.running || current.count != otter_links.len() || current.error.is_some() {
-            let ready = crate::otter::start_all_silent(app, state, &otter_links)?;
-            if ready.error.is_some() || ready.count != otter_links.len() {
+        let same_links = state.otter.lock().unwrap().links == wanted_links;
+        if !same_links || !current.running || current.count != wanted_links.len() || current.error.is_some() {
+            let ready = crate::otter::start_all_silent(app, state, &wanted_links)?;
+            if ready.error.is_some() || ready.count != wanted_links.len() {
                 return Err(ready.error.unwrap_or_else(|| "Otter 节点未全部就绪".into()));
             }
         }
     }
     ensure_generation(state, generation)?;
-    let otter = if otter_links.is_empty() { Vec::new() } else { crate::otter::socks_list(state) };
-    if otter.len() != otter_links.len() { return Err("Otter 节点未全部就绪".into()); }
+    let otter: Vec<(String, u16)> = if otter_links.is_empty() {
+        Vec::new()
+    } else {
+        let started = crate::otter::socks_list(state);
+        otter_links
+            .iter()
+            .enumerate()
+            .map(|(index, link)| {
+                let name = crate::proxy::otter_display_name(link, index);
+                let port = started.iter().find(|(n, _)| *n == name).map(|(_, p)| *p).unwrap_or(1);
+                (name, port)
+            })
+            .collect()
+    };
+    if !otter_links.is_empty() {
+        let live = otter.iter().filter(|(_, port)| *port > 1).count();
+        let required = if cfg!(target_os = "android") { 1 } else { otter_links.len() };
+        if live < required { return Err("Otter 节点未全部就绪".into()); }
+    }
     let mixed = pick_port(eff.mixed_port, 100);
     let mut ctl = pick_port(eff.ctl_port, 100);
     if ctl == mixed { ctl = pick_port(ctl.saturating_add(1), 100); }
@@ -473,16 +522,31 @@ fn start_prepared_locked(app: &AppHandle, state: &AppState, generation: u64, pre
     resources.child = Some(cmd.spawn().map_err(|e| format!("启动内核失败: {e}"))?);
     let child = resources.child.as_mut().unwrap();
     let pid = child.id();
-    if let Some(out) = child.stdout.take() { spawn_pipe(app.clone(), out); }
-    if let Some(err) = child.stderr.take() { spawn_pipe(app.clone(), err); }
-    for _ in 0..12 {
+    let startup = std::sync::Arc::new(std::sync::Mutex::new(crate::tun::StartupReadiness::new(verify_tun)));
+    if let Some(out) = child.stdout.take() { spawn_pipe(app.clone(), out, startup.clone()); }
+    if let Some(err) = child.stderr.take() { spawn_pipe(app.clone(), err, startup.clone()); }
+    let started = std::time::Instant::now();
+    loop {
         ensure_generation(state, generation)?;
-        std::thread::sleep(std::time::Duration::from_millis(80));
         if let Some(code) = resources.child.as_mut().unwrap().try_wait().map_err(|e| format!("检查内核失败: {e}"))? {
             return Err(format!("内核启动后立即退出(退出码 {code:?}),请查看日志页的 mihomo 输出"));
         }
+        // mihomo keeps serving the controller and mixed port when TUN initialization fails.
+        // Only this child's listener event can establish TUN readiness.
+        if startup.lock().unwrap().check(started.elapsed())? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(80));
     }
     ensure_generation(state, generation)?;
+    if verify_tun {
+        confirm_tun_startup(ctl, mixed, &eff.ctl_secret, &requested_log_level, &eff.log_level)?;
+        ensure_generation(state, generation)?;
+        if eff.log_level != requested_log_level {
+            // Keep the generated file consistent with both settings and the restored live level.
+            eff.log_level = requested_log_level;
+            let body = crate::proxy::build_config_checked(&eff, &nodes, &clash, &otter, tun_fd)?;
+            std::fs::write(&cfg, body).map_err(|e| format!("恢复配置日志等级失败: {e}"))?;
+        }
+    }
     if eff.sys_proxy {
         resources.proxy_touched = true;
         crate::sysproxy::enable(mixed)?;
@@ -519,10 +583,38 @@ fn start_prepared_locked(app: &AppHandle, state: &AppState, generation: u64, pre
     Ok(())
 }
 
-fn spawn_pipe<R: std::io::Read + Send + 'static>(app: AppHandle, pipe: R) {
+/// The API is checked only after the child emitted its successful TUN listener event.
+/// Reading /configs alone is insufficient: configuration intent can outlive a failed listener.
+fn confirm_tun_startup(port: u16, mixed: u16, secret: &str, requested_level: &str, startup_level: &str) -> Result<(), String> {
+    tauri::async_runtime::block_on(async {
+        let client = reqwest::Client::builder().no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_millis(800))
+            .build().map_err(|e| format!("无法验证 TUN 控制接口: {e}"))?;
+        let url = format!("http://127.0.0.1:{port}/configs");
+        let response = client.get(&url).bearer_auth(secret).send().await
+            .map_err(|e| format!("TUN 已创建但无法连接控制接口: {e}"))?;
+        if !response.status().is_success() { return Err(format!("TUN 控制接口返回 {}", response.status())); }
+        let config: serde_json::Value = response.json().await.map_err(|e| format!("无法读取 TUN 状态: {e}"))?;
+        if config.get("tun").and_then(|tun| tun.get("enable")).and_then(|enabled| enabled.as_bool()) != Some(true)
+            || config.get("mixed-port").and_then(|port| port.as_u64()) != Some(mixed as u64) {
+            return Err("控制接口未确认当前 TUN 与代理端口生效；已取消本次启动".into());
+        }
+        if requested_level != startup_level {
+            let response = client.patch(&url).bearer_auth(secret)
+                .json(&serde_json::json!({ "log-level": requested_level })).send().await
+                .map_err(|e| format!("恢复日志等级失败: {e}"))?;
+            if !response.status().is_success() { return Err(format!("恢复日志等级返回 {}", response.status())); }
+        }
+        Ok(())
+    })
+}
+
+fn spawn_pipe<R: std::io::Read + Send + 'static>(app: AppHandle, pipe: R, startup: std::sync::Arc<std::sync::Mutex<crate::tun::StartupReadiness>>) {
     std::thread::spawn(move || {
         let reader = BufReader::new(pipe);
         for line in reader.lines().map_while(Result::ok) {
+            startup.lock().unwrap().observe(&line);
             let st = app.state::<AppState>();
             let level = if line.contains("level=error") {
                 "error"

@@ -769,7 +769,8 @@ pub fn preview_nodes(settings: &Settings, profile: &crate::model::Profile) -> Re
     // 直接使用启动配置的最终成员列表，包含重名/保留名处理、Otter 和 DIRECT。
     let text = build_config_checked(settings, &nodes, &clash, &preview_otter(&links), None)?;
     let config: Value = serde_yaml::from_str(&text).map_err(|_| "读取节点预览失败")?;
-    let members = config["proxy-groups"].as_sequence().and_then(|groups| groups.last())
+    let members = config["proxy-groups"].as_sequence()
+        .and_then(|groups| groups.iter().find(|group| group["name"].as_str() == Some("节点选择")))
         .and_then(|group| group["proxies"].as_sequence()).ok_or("节点选择组不存在")?;
     let selected = members.first().and_then(Value::as_str).unwrap_or("");
     let entries = config["proxies"].as_sequence().ok_or("节点列表无效")?;
@@ -894,6 +895,12 @@ fn render_config(
         s("fallback"),
         Value::Sequence(vec![s("https://1.1.1.1/dns-query"), s("https://dns.google/dns-query")]),
     );
+    // GeoIP filtering defaults to true in mihomo, even when DNS is disabled.
+    // Explicit CIDR filtering keeps fallback useful without requiring Country.mmdb.
+    let mut fallback_filter = Mapping::new();
+    fallback_filter.insert(s("geoip"), Value::Bool(false));
+    fallback_filter.insert(s("ipcidr"), Value::Sequence(vec![s("240.0.0.0/4"), s("0.0.0.0/32")]));
+    dns.insert(s("fallback-filter"), Value::Mapping(fallback_filter));
     put(&mut root, "dns", Value::Mapping(dns));
 
     if settings.tun {
@@ -989,11 +996,26 @@ fn render_config(
         sel.insert(s("proxies"), Value::Sequence(vec![s("REJECT")]));
         groups.push(Value::Mapping(sel));
     }
+    // mihomo otherwise creates GLOBAL with DIRECT as its first member. Route
+    // global mode through the same selector used by the app and rule mode.
+    let mut global = Mapping::new();
+    global.insert(s("name"), s("GLOBAL"));
+    global.insert(s("type"), s("select"));
+    global.insert(s("proxies"), Value::Sequence(vec![s("节点选择")]));
+    groups.push(Value::Mapping(global));
     put(&mut root, "proxy-groups", Value::Sequence(groups));
 
+    // Private ranges do not require a GeoIP database or a first-run download.
     let rules = vec![
-        s("GEOIP,LAN,DIRECT,no-resolve"),
-        s("GEOIP,PRIVATE,DIRECT,no-resolve"),
+        s("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"),
+        s("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"),
+        s("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve"),
+        s("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"),
+        s("IP-CIDR,169.254.0.0/16,DIRECT,no-resolve"),
+        s("IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"),
+        s("IP-CIDR6,::1/128,DIRECT,no-resolve"),
+        s("IP-CIDR6,fc00::/7,DIRECT,no-resolve"),
+        s("IP-CIDR6,fe80::/10,DIRECT,no-resolve"),
         s("MATCH,节点选择"),
     ];
     put(&mut root, "rules", Value::Sequence(rules));
@@ -1226,7 +1248,7 @@ rules:
         assert_eq!(names, vec!["HK 01", "JP 02", "HK 01 2", "Otter"]);
         // 全部进两个分组
         let groups = val["proxy-groups"].as_sequence().unwrap();
-        for g in groups {
+        for g in groups.iter().filter(|group| group["name"].as_str() != Some("GLOBAL")) {
             let list: Vec<&str> = g["proxies"].as_sequence().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
             assert!(list.contains(&"HK 01 2"));
             assert!(list.contains(&"Otter"));
@@ -1264,7 +1286,9 @@ rules:
         assert_eq!(proxies[4]["server"].as_str().unwrap(), "127.0.0.1");
         assert_eq!(proxies[4]["port"].as_u64().unwrap(), 17800);
         let groups = val["proxy-groups"].as_sequence().unwrap();
-        assert_eq!(groups.len(), 2);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[2]["name"].as_str(), Some("GLOBAL"));
+        assert_eq!(groups[2]["proxies"], Value::Sequence(vec![s("节点选择")]));
         assert_eq!(groups[0]["name"].as_str().unwrap(), "自动选择");
         assert_eq!(groups[1]["name"].as_str().unwrap(), "节点选择");
         let sel: Vec<String> = groups[1]["proxies"]
@@ -1403,7 +1427,7 @@ rules:
         let text = build_config_full(&active, &[], &[], &[], None);
         let config: Value = serde_yaml::from_str(&text).unwrap();
         assert_eq!(config["proxy-groups"][0]["proxies"], Value::Sequence(vec![s("REJECT")]));
-        assert_eq!(config["rules"][2].as_str(), Some("MATCH,节点选择"));
+        assert_eq!(config["rules"].as_sequence().unwrap().last().and_then(Value::as_str), Some("MATCH,节点选择"));
         assert!(build_config_checked(&settings, &[], &[Value::Null], &[], None).is_err());
         assert!(build_config_checked(&settings, &[], &[Value::Mapping(Mapping::new())], &[], None).is_err());
         assert!(build_config_checked(&settings, &[], &[], &[("Otter".into(), 0)], None).is_err());
@@ -1474,7 +1498,7 @@ rules:
             assert_eq!(names[nodes.len() + clash.len() + index], format!("{name} 5"));
         }
         let groups = config["proxy-groups"].as_sequence().unwrap();
-        assert_eq!(groups.len(), 2);
+        assert_eq!(groups.len(), 3);
         assert_eq!(groups[0]["name"].as_str(), Some("自动选择"));
         assert_eq!(groups[1]["name"].as_str(), Some("节点选择"));
         let auto: Vec<&str> = groups[0]["proxies"].as_sequence().unwrap().iter()

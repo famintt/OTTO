@@ -10,6 +10,8 @@ pub mod model;
 pub mod proxy;
 #[path = "../src-tauri/src/storage.rs"]
 pub mod storage;
+#[path = "../src-tauri/src/tun.rs"]
+pub mod tun;
 // Windows gets the same policy through the real sysproxy adapter below.
 #[cfg(not(windows))]
 #[path = "../src-tauri/src/sysproxy_policy.rs"]
