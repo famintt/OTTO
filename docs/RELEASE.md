@@ -1,6 +1,6 @@
 # 发布候选包与验收
 
-OTTO 1.6.0 在 `OTTO_v1.5.0`（`6ce9ddc9db132a4986dd4bf94266375f7db90a5d`）及 2026-12-04 审计改进基础上，增加 Windows Portable、更新安装默认目录、修复 URI 订阅和离线节点选择。工程检查、实际安装验收和 GitHub 发布分别记录；清单缺失的上游信任、签名及许可证证据仍保留为待补项。
+OTTO 1.6.0 在 `OTTO_v1.5.0`（`6ce9ddc9db132a4986dd4bf94266375f7db90a5d`）及 2026-12-04 审计改进基础上，增加 Windows Portable、更新安装默认目录、修复 URI 订阅和离线节点选择。1.6.1 在此基础上修复停机延迟测试：独立内核探测、并发与请求失效检查，不接管系统代理或 TUN。已推送的 1.6.0 标签保持不变。工程检查、实际安装验收和 GitHub 发布分别记录；清单缺失的上游信任、签名及许可证证据仍保留为待补项。
 
 ## 日常检查
 
@@ -52,20 +52,20 @@ python scripts/release_tools.py sources
 
 `assemble` 再次检查生产配置、信任清单及法律/源码材料，要求唯一非空产物；已有候选目录会拒绝覆盖。目录包含包、legal/、两份清单、发布说明、候选记录和 SHA256SUMS。输出哈希用于校验最终分发完整性，不能取代上游下载信任。候选记录标为 `candidate-not-published`，不要将它改称已发布。
 
-## Windows 1.6.0 本地构建与 Portable
+## Windows 1.6.1 本地构建与 Portable
 
 准备好真实 `core/mihomo.exe`、`core/otter-client.exe` 和法律/源码记录后，在 Windows x64 + MSVC + WebView2 上执行：
 
 ```sh
 npx --yes pnpm@9.15.9 install --frozen-lockfile
 npx --yes pnpm@9.15.9 tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis -- --locked
-python scripts/build_windows_portable.py
+python scripts/build_windows_portable.py --output-dir release-candidate/windows-1.6.1
 python -m unittest discover -s scripts -p test_windows_portable.py -v
 ```
 
-NSIS 全新安装的默认目录为 `D:\Program Files\OTTO`。保留显式 `/D=` 与历史注册表安装目录，缺少 D 盘时保留当前用户路径；历史用户通过相同 HKCU 安装身份升级。Portable 输出 `OTTO_1.6.0_x64-portable.zip` 及 SHA256 校验文件，必须由本次 release `OTTO.exe` 和两个真实核心组装，不能使用 debug EXE。
+NSIS 全新安装的默认目录为 `D:\Program Files\OTTO`。保留显式 `/D=` 与历史注册表安装目录，缺少 D 盘时保留当前用户路径；历史用户通过相同 HKCU 安装身份升级。Portable 输出 `OTTO_1.6.1_x64-portable.zip` 及 SHA256 校验文件，必须由本次 release `OTTO.exe` 和两个真实核心组装，不能使用 debug EXE。
 
-Portable 带 `portable.flag`，数据写在 EXE 旁 `data/`，不依赖启动时的工作目录；`OTTO_DATA_DIR` 非空时优先。归档不包含本机订阅、运行配置或日志；升级 Portable 时保留已有 `data/`。打包脚本不会绕过上述受控 CI 的上游/法律门禁，其本地 candidate 元数据也不冒充已发布。Windows 本轮实际验证结果记录在 `docs/VALIDATION-1.6.0.md`。
+Portable 带 `portable.flag`，数据写在 EXE 旁 `data/`，不依赖启动时的工作目录；`OTTO_DATA_DIR` 非空时优先。归档不包含本机订阅、运行配置或日志；升级 Portable 时保留已有 `data/`。打包脚本不会绕过上述受控 CI 的上游/法律门禁，其本地 candidate 元数据也不冒充已发布。Windows 本轮实际验证结果记录在 `docs/VALIDATION-1.6.1.md`；1.6.0 的历史验证记录保留。延迟回归在 Windows 原生 crate 中使用真实 mihomo 与本地 HTTP 代理 fixture，验证停机测速、特殊名称、组隔离、失败、取消与进程回收。
 
 ## Android 固定身份与工具链
 

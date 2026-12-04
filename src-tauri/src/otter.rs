@@ -193,6 +193,7 @@ fn spawn_pipe(app: AppHandle, pipe: impl std::io::Read + Send + 'static) {
 #[cfg(target_os = "android")]
 fn start_one(
     _app: &AppHandle,
+    _state: &AppState,
     _exe: &Path,
     _dir: &Path,
     link: &str,
@@ -228,6 +229,7 @@ fn start_one(
 #[cfg(not(target_os = "android"))]
 fn start_one(
     app: &AppHandle,
+    state: &AppState,
     exe: &Path,
     dir: &Path,
     link: &str,
@@ -279,7 +281,7 @@ fn start_one(
     loop {
         if Instant::now() >= deadline {
             let error = format!("{name} 未能在 12 秒内监听 127.0.0.1:{socks},请查看日志页");
-            return Err(rollback_start_child(app, name, link, socks, child, error));
+            return Err(rollback_start_child(state, name, link, socks, child, error));
         }
         match child.try_wait() {
             Ok(Some(code)) => {
@@ -288,7 +290,7 @@ fn start_one(
             Ok(None) => {}
             Err(e) => {
                 let error = format!("{name} 状态读取失败: {e}");
-                return Err(rollback_start_child(app, name, link, socks, child, error));
+                return Err(rollback_start_child(state, name, link, socks, child, error));
             }
         }
         if socks_alive(socks) {
@@ -310,7 +312,7 @@ fn start_one(
 /// 尚未登记的启动失败进程也必须保留清理所有权，供本轮统一回滚或下一次停止重试。
 #[cfg(not(target_os = "android"))]
 fn rollback_start_child(
-    app: &AppHandle,
+    state: &AppState,
     name: &str,
     link: &str,
     port: u16,
@@ -319,7 +321,7 @@ fn rollback_start_child(
 ) -> String {
     if let Err(cleanup) = stop_child(&mut child) {
         let pid = child.id();
-        app.state::<AppState>().otter.lock().unwrap().instances.push(OtterInstance {
+        state.otter.lock().unwrap().instances.push(OtterInstance {
             name: name.into(), link: link.into(), port, pid,
             child: Some(child), started: Instant::now(),
         });
@@ -433,7 +435,7 @@ fn start_all_inner(
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
         for (i, link) in want.iter().enumerate() {
             let name = node_name(i);
-            let inst = start_one(app, &exe, &dir, link, &name, i)?;
+            let inst = start_one(app, state, &exe, &dir, link, &name, i)?;
             let how = if inst.pid > 0 { format!("pid={}", inst.pid) } else { "JNI".to_string() };
             state.push_log("info", format!("{name} 已启动({how})本地 SOCKS 127.0.0.1:{}", inst.port));
             state.otter.lock().unwrap().instances.push(inst);

@@ -2,6 +2,7 @@
 mod autostart;
 mod core;
 pub mod lifecycle;
+mod latency;
 mod model;
 mod otter;
 #[cfg(target_os = "android")]
@@ -160,17 +161,11 @@ async fn proxy_select(
 
 #[tauri::command]
 async fn proxy_delay(
+    app: AppHandle,
     state: State<'_, AppState>,
     group: Option<String>,
 ) -> Result<Vec<ProxyNode>, String> {
-    let group = group.unwrap_or_else(|| "节点选择".to_string());
-    let list = core::proxies(&state).await?;
-    let mut out = Vec::new();
-    for mut node in list.into_iter().filter(|node| node.group == group && node.name != "DIRECT") {
-        node.delay = core::delay_test(&state, &node.name).await;
-        out.push(node);
-    }
-    Ok(out)
+    latency::test(Some(&app), &state, group.as_deref().unwrap_or("节点选择")).await
 }
 
 #[tauri::command]
@@ -594,8 +589,6 @@ pub fn run() {
             if let Some(p) = cfg {
                 st.push_log("info", format!("当前配置:{} · {} 节点", p.name, p.node_count));
             }
-            drop(st);
-
             // 看门狗:内核退出自动重启
             core::spawn_watchdog(app.handle().clone());
 

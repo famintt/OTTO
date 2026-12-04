@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, on, fmtBytes, fmtDuration, type CoreStatus, type Mode, type Snapshot, type Settings } from "../ipc";
+import { api, on, fmtBytes, fmtDuration, type CoreStatus, type Mode, type Snapshot, type Settings, type ProxyNode } from "../ipc";
 import { Card, CardHead, Icons, Ring, Segmented, Sparkline, StatCard, Toggle } from "../components/ui";
 import { redactSensitiveUrls } from "../privacy";
 
 const SAMPLES = 60;
+const isGroup = (node: ProxyNode) => ["selector", "urltest", "fallback", "loadbalance", "relay"].includes(node.kind.toLowerCase().replace(/-/g, ""));
+const isTestable = (node: ProxyNode) => !isGroup(node) && !["direct", "reject", "rejectdrop", "pass"].includes(node.kind.toLowerCase().replace(/-/g, ""))
+  && !["DIRECT", "REJECT"].includes(node.name);
 const EMPTY: Snapshot = { up_speed: 0, down_speed: 0, up_total: 0, down_total: 0, conn_count: 0, mem_bytes: 0, started_at: 0 };
 
 export default function Home(props: { status: CoreStatus | null; mode: Mode; onMode: (m: Mode) => void; busy?: boolean }) {
@@ -20,9 +23,16 @@ export default function Home(props: { status: CoreStatus | null; mode: Mode; onM
   const [error, setError] = useState<string | null>(null);
   const pending = useRef(false);
   const delayRequest = useRef(0);
+  const delayPending = useRef(false);
+  const resetDelay = () => {
+    delayRequest.current++;
+    delayPending.current = false;
+    setDelay({ label: "未测试" }); setTesting(false);
+  };
   const settingsRevision = useRef(-1);
-  const applySettings = (saved: Settings) => {
+  const applySettings = (saved: Settings, fromEvent = false) => {
     if (saved.revision < settingsRevision.current) return;
+    if (saved.revision !== settingsRevision.current && (fromEvent || settingsRevision.current >= 0)) resetDelay();
     settingsRevision.current = saved.revision;
     setSysProxy(saved.sys_proxy); setTun(saved.tun); setSettingsLoaded(true);
   };
@@ -55,17 +65,16 @@ export default function Home(props: { status: CoreStatus | null; mode: Mode; onM
   useEffect(() => {
     let alive = true;
     let stop: (() => void) | null = null;
-    void on<Settings>("core://settings", (saved) => { if (alive) applySettings(saved); }).then((unlisten) => {
+    void on<Settings>("core://settings", (saved) => { if (alive) applySettings(saved, true); }).then((unlisten) => {
       if (alive) stop = unlisten; else unlisten?.();
     }).catch((e) => { if (alive) setError("设置状态订阅失败：" + redactSensitiveUrls(String(e))); });
     return () => { alive = false; stop?.(); };
   }, []);
   useEffect(() => { void api.lanIp().then(setLanIp).catch(() => {}); }, []);
   useEffect(() => {
-    delayRequest.current++;
-    setDelay({ label: "未测试" }); setTesting(false);
+    resetDelay();
     return () => { delayRequest.current++; };
-  }, [running, props.mode]);
+  }, [running, props.status?.pid, props.status?.ctl_port, props.mode]);
 
   const change = async (kind: "sysproxy" | "tun", value: boolean) => {
     if (pending.current) return;
@@ -87,15 +96,23 @@ export default function Home(props: { status: CoreStatus | null; mode: Mode; onM
   };
 
   const testDelay = async () => {
-    if (!running || testing) return;
+    if (delayPending.current || changing || props.busy) return;
     const request = ++delayRequest.current;
+    delayPending.current = true;
     setTesting(true); setDelay({ label: "检测中…" });
     try {
       if (props.mode === "direct") { setDelay({ label: "直连模式" }); return; }
-      const nodes = await api.proxies();
+      const nodes = running ? await api.proxies() : await api.nodes();
       if (request !== delayRequest.current) return;
-      const target = nodes.find((n) => n.group === "节点选择" && n.selected) ?? nodes.find((n) => n.selected);
+      let target = nodes.find((n) => n.group === "节点选择" && n.selected) ?? nodes.find((n) => n.selected);
+      const visited = new Set<string>();
+      while (target && isGroup(target) && !visited.has(target.name)) {
+        visited.add(target.name);
+        const members = nodes.filter((n) => n.group === target!.name);
+        target = members.find((n) => n.selected) ?? (!running ? members.find(isTestable) : undefined);
+      }
       if (!target) { setDelay({ label: "无当前节点" }); return; }
+      if (!isTestable(target)) { setDelay({ label: "当前节点不支持测速", target: target.group + " · " + target.name }); return; }
       const results = await api.proxyDelay(target.group);
       if (request !== delayRequest.current) return;
       const tested = results.find((n) => n.group === target.group && n.name === target.name);
@@ -105,7 +122,7 @@ export default function Home(props: { status: CoreStatus | null; mode: Mode; onM
       });
     } catch (e) {
       if (request === delayRequest.current) setDelay({ label: "检测失败", target: redactSensitiveUrls(String(e)) });
-    } finally { if (request === delayRequest.current) setTesting(false); }
+    } finally { if (request === delayRequest.current) { delayPending.current = false; setTesting(false); } }
   };
 
   const up = fmtBytes(snap.up_speed, true);
@@ -195,15 +212,15 @@ export default function Home(props: { status: CoreStatus | null; mode: Mode; onM
       <Card className="span-4 tight">
         <div className="stat-label"><span className="icon-badge">{Icons.pulse}</span>网络检测</div>
         <div style={{ display: "flex", alignItems: "baseline", gap: 8, marginTop: 4 }}>
-          <span className="stat-value sm">{running ? delay.label : "内核未运行"}</span>
+          <span className="stat-value sm">{delay.label}</span>
           <span style={{ flex: 1 }} />
           <button
             className="btn ghost" style={{ padding: "2px 8px" }}
-            disabled={!running || testing || controlsBusy}
+            disabled={testing || controlsBusy}
             onClick={() => void testDelay()}
           >{testing ? "检测中…" : "重新检测"}</button>
         </div>
-        {running && delay.target ? <div className="hint" style={{ overflowWrap: "anywhere" }}>{delay.target}</div> : null}
+        {delay.target ? <div className="hint" role={delay.label === "检测失败" ? "alert" : undefined} style={{ overflowWrap: "anywhere" }}>{delay.target}</div> : null}
       </Card>
 
       <Card className="span-4 tight">

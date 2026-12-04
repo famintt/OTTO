@@ -1,22 +1,38 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { api, type CoreStatus, type ProxyNode } from "./ipc";
+import { api, defaultSettings, on, type CoreStatus, type ProxyNode } from "./ipc";
+import Home from "./pages/Home";
 import Proxies from "./pages/Proxies";
 import Connections from "./pages/Connections";
 import Rules from "./pages/Rules";
 
 vi.mock("./ipc", async (original) => {
   const actual = await original<typeof import("./ipc")>();
-  return { ...actual, api: Object.fromEntries(Object.keys(actual.api).map((key) => [key, vi.fn()])) };
+  return { ...actual, on: vi.fn(), api: Object.fromEntries(Object.keys(actual.api).map((key) => [key, vi.fn()])) };
 });
 
 const status: CoreStatus = { running: true, vpn_active: false, pid: 1, version: "test", uptime_secs: 1, ctl_port: 9090, error: null };
 const live: ProxyNode = { name: "live-controller-name", group: "节点选择", kind: "VLESS", delay: null, selected: true };
 const offline: ProxyNode = { ...live, name: "offline-clash-name", selected: false };
+const listeners = new Map<string, (payload: unknown) => void>();
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+};
 
 beforeEach(() => {
   vi.resetAllMocks();
+  listeners.clear();
+  vi.mocked(on).mockImplementation(async (event, callback) => {
+    listeners.set(event, (payload) => callback(payload as never));
+    return () => { listeners.delete(event); };
+  });
+  vi.mocked(api.settingsGet).mockResolvedValue({ ...defaultSettings, revision: 7, active_profile: 1 });
+  vi.mocked(api.snapshot).mockResolvedValue({ up_speed: 0, down_speed: 0, up_total: 0, down_total: 0, conn_count: 0, mem_bytes: 0, started_at: 0 });
+  vi.mocked(api.lanIp).mockResolvedValue("127.0.0.1");
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   vi.mocked(api.coreStatus).mockResolvedValue(status);
   vi.mocked(api.proxies).mockResolvedValue([live]);
   vi.mocked(api.nodes).mockResolvedValue([offline]);
@@ -51,7 +67,7 @@ describe("controller node lists", () => {
     render(<Proxies />);
     const row = await screen.findByRole("button", { name: /选择节点 offline-clash-name/ });
     expect((row as HTMLButtonElement).disabled).toBe(false);
-    expect((screen.getByRole("button", { name: "延迟测试" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "延迟测试" }) as HTMLButtonElement).disabled).toBe(false);
     await user.click(row);
     expect(api.proxySelect).toHaveBeenCalledWith("节点选择", offline.name);
     await screen.findByText("下次启动");
@@ -127,6 +143,164 @@ describe("controller node lists", () => {
     await screen.findByRole("button", { name: /选择节点 live-controller-name/ });
     await user.click(screen.getByRole("button", { name: "延迟测试" }));
     expect((await screen.findByRole("alert")).textContent).toContain("delay HTTP 401");
+  });
+});
+
+describe("latency request ownership", () => {
+  it("tests imported offline nodes without starting the main core or taking over traffic", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.coreStatus).mockResolvedValue({ ...status, running: false });
+    vi.mocked(api.proxyDelay).mockResolvedValue([{ ...offline, delay: 42 }]);
+    render(<Proxies />);
+    await screen.findByRole("button", { name: /选择节点 offline-clash-name/ });
+    await user.click(screen.getByRole("button", { name: "延迟测试" }));
+    await screen.findByText("42ms");
+    expect(api.proxyDelay).toHaveBeenCalledWith("节点选择");
+    expect(api.proxies).not.toHaveBeenCalled();
+    expect(api.coreStart).not.toHaveBeenCalled();
+    expect(api.coreRestart).not.toHaveBeenCalled();
+    expect(api.sysProxy).not.toHaveBeenCalled();
+    expect(api.settingsSet).not.toHaveBeenCalled();
+  });
+
+  it("applies returned delays only to the requested group, including duplicate node names", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.proxies).mockResolvedValue([live, { ...live, group: "其他组" }]);
+    vi.mocked(api.proxyDelay).mockResolvedValue([{ ...live, delay: 42 }, { ...live, group: "其他组", delay: 999 }]);
+    render(<Proxies />);
+    await screen.findByRole("button", { name: "选择节点 live-controller-name（节点选择）" });
+    await user.click(screen.getAllByRole("button", { name: "延迟测试" })[0]);
+    await screen.findByText("42ms");
+    expect(within(screen.getByRole("button", { name: "选择节点 live-controller-name（其他组）" })).queryByText("999ms")).toBeNull();
+    expect(within(screen.getByRole("button", { name: "选择节点 live-controller-name（其他组）" })).getByText("—")).toBeTruthy();
+  });
+
+  it("reports a missing batch result and clears the previous latency instead of displaying stale success", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.proxies).mockResolvedValue([{ ...live, delay: 55 }]);
+    vi.mocked(api.proxyDelay).mockResolvedValue([]);
+    render(<Proxies />);
+    await screen.findByText("55ms");
+    await user.click(screen.getByRole("button", { name: "延迟测试" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("未返回");
+    expect(screen.queryByText("55ms")).toBeNull();
+    expect(screen.queryByText("超时")).toBeNull();
+  });
+
+  it("accepts a leaf-only batch without treating group references or DIRECT as missing results", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.proxies).mockResolvedValue([
+      live,
+      { ...live, name: "自动选择", kind: "url-test", selected: false },
+      { ...live, name: "链式代理", kind: "Relay", selected: false },
+      { ...live, name: "DIRECT", kind: "Direct", selected: false },
+    ]);
+    vi.mocked(api.proxyDelay).mockResolvedValue([{ ...live, delay: 42 }]);
+    render(<Proxies />);
+    await screen.findByRole("button", { name: /选择节点 live-controller-name/ });
+    await user.click(screen.getByRole("button", { name: "延迟测试" }));
+    await screen.findByText("42ms");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(within(screen.getByRole("button", { name: "选择节点 自动选择（节点选择）" })).getByText("—")).toBeTruthy();
+    expect(within(screen.getByRole("button", { name: "选择节点 DIRECT（节点选择）" })).getByText("—")).toBeTruthy();
+  });
+
+  it("keeps a group containing only nonmeasurable references disabled", async () => {
+    vi.mocked(api.proxies).mockResolvedValue([
+      { ...live, name: "自动选择", kind: "url-test" },
+      { ...live, name: "链式代理", kind: "Relay" },
+      { ...live, name: "丢弃", kind: "reject-drop" },
+    ]);
+    render(<Proxies />);
+    await screen.findByRole("button", { name: /选择节点 自动选择/ });
+    expect((screen.getByRole("button", { name: "延迟测试" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(api.proxyDelay).not.toHaveBeenCalled();
+  });
+
+  it("discards an old profile batch even when the new profile reuses its group and node name", async () => {
+    const user = userEvent.setup();
+    const old = deferred<ProxyNode[]>();
+    vi.mocked(api.proxyDelay).mockReturnValueOnce(old.promise).mockResolvedValue([{ ...live, delay: 42 }]);
+    render(<Proxies />);
+    await screen.findByRole("button", { name: /选择节点 live-controller-name/ });
+    await user.click(screen.getByRole("button", { name: "延迟测试" }));
+    await waitFor(() => expect(api.proxyDelay).toHaveBeenCalledTimes(1));
+    await act(async () => { listeners.get("core://settings")?.({ ...defaultSettings, revision: 8, active_profile: 2 }); });
+    await waitFor(() => expect(api.proxies).toHaveBeenCalledTimes(2));
+    await user.click(screen.getByRole("button", { name: "延迟测试" }));
+    await screen.findByText("42ms");
+    await act(async () => { old.resolve([{ ...live, delay: 999 }]); });
+    expect(screen.getByText("42ms")).toBeTruthy();
+    expect(screen.queryByText("999ms")).toBeNull();
+  });
+
+  it("shows an offline Home test result without changing system proxy or TUN settings", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.nodes).mockResolvedValue([{ ...offline, selected: true }]);
+    vi.mocked(api.proxyDelay).mockResolvedValue([{ ...offline, delay: 42 }]);
+    render(<Home status={{ ...status, running: false }} mode="rule" onMode={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "重新检测" }));
+    await screen.findByText("42 ms");
+    expect(screen.getByText("节点选择 · offline-clash-name")).toBeTruthy();
+    expect(api.proxies).not.toHaveBeenCalled();
+    expect(api.proxyDelay).toHaveBeenCalledWith("节点选择");
+    expect(api.coreStart).not.toHaveBeenCalled();
+    expect(api.coreRestart).not.toHaveBeenCalled();
+    expect(api.sysProxy).not.toHaveBeenCalled();
+    expect(api.settingsSet).not.toHaveBeenCalled();
+  });
+
+  it.each(["URLTest", "url-test", "LOAD-BALANCE", "Relay"])("resolves the selected %s group to the actual leaf tested by Home", async (kind) => {
+    const user = userEvent.setup();
+    vi.mocked(api.proxies).mockResolvedValue([
+      { ...live, name: "自动选择", kind },
+      { ...live, group: "自动选择" },
+    ]);
+    vi.mocked(api.proxyDelay).mockResolvedValue([{ ...live, group: "自动选择", delay: 42 }]);
+    render(<Home status={status} mode="rule" onMode={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "重新检测" }));
+    await screen.findByText("42 ms");
+    expect(api.proxyDelay).toHaveBeenCalledWith("自动选择");
+    expect(screen.getByText("自动选择 · live-controller-name")).toBeTruthy();
+  });
+
+  it("discards Home results from a previous subscription while the core remains running", async () => {
+    const user = userEvent.setup();
+    const old = deferred<ProxyNode[]>();
+    vi.mocked(api.proxyDelay).mockReturnValueOnce(old.promise).mockResolvedValue([{ ...live, delay: 42 }]);
+    render(<Home status={status} mode="rule" onMode={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "重新检测" }));
+    await waitFor(() => expect(api.proxyDelay).toHaveBeenCalledTimes(1));
+    await act(async () => { listeners.get("core://settings")?.({ ...defaultSettings, revision: 8, active_profile: 2 }); });
+    await user.click(screen.getByRole("button", { name: "重新检测" }));
+    await screen.findByText("42 ms");
+    await act(async () => { old.resolve([{ ...live, delay: 999 }]); });
+    expect(screen.getByText("42 ms")).toBeTruthy();
+    expect(screen.queryByText("999 ms")).toBeNull();
+  });
+
+  it("invalidates Home results when a running core is replaced without an intervening stopped render", async () => {
+    const user = userEvent.setup();
+    const old = deferred<ProxyNode[]>();
+    vi.mocked(api.proxyDelay).mockReturnValue(old.promise);
+    const view = render(<Home status={status} mode="rule" onMode={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "重新检测" }));
+    await waitFor(() => expect(api.proxyDelay).toHaveBeenCalledTimes(1));
+    view.rerender(<Home status={{ ...status, pid: 2 }} mode="rule" onMode={vi.fn()} />);
+    await act(async () => { old.resolve([{ ...live, delay: 999 }]); });
+    expect(screen.queryByText("999 ms")).toBeNull();
+    expect(screen.getByText("未测试")).toBeTruthy();
+  });
+
+  it("keeps explicit backend cancellation visible and redacts sensitive failure URLs", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.proxyDelay).mockRejectedValue(new Error("配置已变化，测速已取消 https://user:password@example.invalid/private?token=secret"));
+    render(<Home status={{ ...status, running: false }} mode="rule" onMode={vi.fn()} />);
+    vi.mocked(api.nodes).mockResolvedValue([{ ...offline, selected: true }]);
+    await user.click(screen.getByRole("button", { name: "重新检测" }));
+    await screen.findByText("检测失败");
+    expect(screen.getByText(/配置已变化，测速已取消/).textContent).not.toContain("password");
+    expect(screen.getByText(/配置已变化，测速已取消/).textContent).not.toContain("token=secret");
   });
 });
 

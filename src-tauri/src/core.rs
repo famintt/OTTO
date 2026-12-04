@@ -210,7 +210,7 @@ fn prepare_configuration_for_generation(state: &AppState, settings: &crate::mode
     Ok(prepared)
 }
 
-fn require_core(state: &AppState) -> Result<std::path::PathBuf, String> {
+pub(crate) fn require_core(state: &AppState) -> Result<std::path::PathBuf, String> {
     core_path(state).ok_or_else(|| format!(
         "未找到内核 {}。请把 mihomo 放到 {} 或安装目录下(设置 → 内核 → 下载内核)。",
         core_name(), state.work.display()
@@ -541,7 +541,7 @@ fn spawn_pipe<R: std::io::Read + Send + 'static>(app: AppHandle, pipe: R) {
     });
 }
 
-fn terminate_child(child: &mut std::process::Child) -> Result<(), String> {
+pub(crate) fn terminate_child(child: &mut std::process::Child) -> Result<(), String> {
     if child.try_wait().map_err(|e| e.to_string())?.is_some() { return Ok(()); }
     child.kill().map_err(|e| e.to_string())?;
     child.wait().map_err(|e| e.to_string())?;
@@ -772,7 +772,7 @@ fn session_matches(state: &AppState, rt: &crate::state::Runtime, session: &crate
         && rt.ctl_secret == session.secret && rt.pid == Some(session.pid)
 }
 
-fn controller_session(state: &AppState) -> Result<crate::lifecycle::ControllerSession, String> {
+pub(crate) fn controller_session(state: &AppState) -> Result<crate::lifecycle::ControllerSession, String> {
     let mut rt = state.runtime.lock().unwrap();
     if rt.stop_requested || !crate::lifecycle::is_current(&state.generation, rt.generation) {
         return Err("内核已停止或控制会话已变更".into());
@@ -787,7 +787,7 @@ fn controller_session(state: &AppState) -> Result<crate::lifecycle::ControllerSe
     crate::lifecycle::ControllerSession::new(rt.generation, rt.ctl_port, rt.ctl_secret.clone(), rt.pid.ok_or("内核PID缺失")?)
 }
 
-fn ensure_session(state: &AppState, expected: &crate::lifecycle::ControllerSession) -> Result<(), String> {
+pub(crate) fn ensure_session(state: &AppState, expected: &crate::lifecycle::ControllerSession) -> Result<(), String> {
     let current = controller_session(state)?;
     if current == *expected { Ok(()) } else { Err("内核控制会话已变更".into()) }
 }
@@ -885,15 +885,6 @@ pub async fn proxies(state: &AppState) -> Result<Vec<ProxyNode>, String> {
     Ok(out)
 }
 
-/// 单节点延迟测试(mihomo /proxies/{name}/delay)
-pub async fn delay_test(state: &AppState, name: &str) -> Option<u32> {
-    let session = controller_session(state).ok()?;
-    let path = format!("/proxies/{}/delay?timeout=5000&url={}", urlencode(name), urlencode(&state.settings().test_url));
-    let value = request_session(state, &session, reqwest::Method::GET, &path, None, std::time::Duration::from_secs(8)).await.ok()?;
-    ensure_session(state, &session).ok()?;
-    value.get("delay").and_then(|delay| delay.as_u64()).and_then(|delay| u32::try_from(delay).ok())
-}
-
 // Only selections serialize across await; mutation/lifecycle guards stay in short sync scopes.
 static PROXY_SELECTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -962,7 +953,7 @@ pub async fn select_proxy(app: &AppHandle, state: &AppState, group: &str, name: 
     Ok(())
 }
 
-fn urlencode(s: &str) -> String {
+pub(crate) fn urlencode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         match b {

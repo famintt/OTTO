@@ -43,6 +43,7 @@ def main() -> int:
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
+    expected_version = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"] + ".0"
     if os.name != "nt":
         parser.error("Run on Windows with WebView2 installed")
     report = {"archive": args.archive.name, "archive_sha256": digest(args.archive),
@@ -72,7 +73,7 @@ def main() -> int:
                     raise RuntimeError("ZIP CRC verification failed")
                 archive.extractall(target)
             report["executable_version"] = file_version(target / "OTTO.exe")
-            if report["executable_version"] != "1.6.0.0":
+            if report["executable_version"] != expected_version:
                 raise RuntimeError(f"Unexpected version: {report['executable_version']}")
             source_files = {"OTTO.exe": ROOT / "src-tauri/target/release/OTTO.exe",
                             "mihomo.exe": ROOT / "core/mihomo.exe",

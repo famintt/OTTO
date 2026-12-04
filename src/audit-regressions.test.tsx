@@ -28,7 +28,7 @@ beforeEach(() => {
   vi.mocked(on).mockResolvedValue(null);
   vi.mocked(api.settingsGet).mockResolvedValue(savedSettings());
   vi.mocked(api.coreStatus).mockResolvedValue(status);
-  vi.mocked(api.appInfo).mockResolvedValue({ version: "1.6.0", work_dir: "", core: null, core_version: null });
+  vi.mocked(api.appInfo).mockResolvedValue({ version: "1.6.1", work_dir: "", core: null, core_version: null });
   vi.mocked(api.otterStatus).mockResolvedValue({ running: false, count: 0, socks_port: 0, uptime_secs: 0, link: "", exe: null, error: null, nodes: [] });
   vi.mocked(api.snapshot).mockResolvedValue({ up_speed: 0, down_speed: 0, up_total: 0, down_total: 0, conn_count: 0, mem_bytes: 0, started_at: 0 });
   vi.mocked(api.lanIp).mockResolvedValue("127.0.0.1");
@@ -175,7 +175,7 @@ describe("home runtime and delay UI", () => {
     expect(screen.queryByText("999 ms")).toBeNull();
   });
 
-  it("distinguishes no selection, timeout and stopped core", async () => {
+  it("distinguishes no selection and timeout, then clears the stopped session result while allowing a new test", async () => {
     const user = userEvent.setup();
     vi.mocked(api.proxies).mockResolvedValue([]);
     const view = render(<Home status={status} mode="rule" onMode={vi.fn()} />);
@@ -186,7 +186,7 @@ describe("home runtime and delay UI", () => {
     await user.click(screen.getByRole("button", { name: "重新检测" }));
     await screen.findByText("测试超时");
     view.rerender(<Home status={{ ...status, running: false }} mode="rule" onMode={vi.fn()} />);
-    expect((screen.getByRole("button", { name: "重新检测" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "重新检测" }) as HTMLButtonElement).disabled).toBe(false);
     expect(screen.queryByText("测试超时")).toBeNull();
   });
 });

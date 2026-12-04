@@ -4,16 +4,16 @@
 
 ![首页(浅色)](docs/home.png)
 
-> **OTTO 1.6.0**：Windows 提供安装版和 Portable 便携版，修复常见订阅解析及代理组无节点、无法选择的问题。基于 mihomo v1.19.34，支持该内核已实现的全部 Clash 出站协议，Windows 另带 Otter v0.2.6 桥接。macOS 当前仅支持 mihomo；Android 使用 mihomo 与 Otter JNI。
+> **OTTO 1.6.1**：修复订阅节点可见但不能测试延迟的问题；停机时使用独立测速内核，测速完成后自动回收，保留系统代理与 TUN 设置。Windows 提供安装版和 Portable 便携版，包含 1.6.0 的常见订阅解析及代理组节点选择修复。基于 mihomo v1.19.34，支持该内核已实现的全部 Clash 出站协议，Windows 另带 Otter v0.2.6 桥接。macOS 当前仅支持 mihomo；Android 使用 mihomo 与 Otter JNI。
 
 ## 下载安装
 
-下载已发布版本请到 [Releases](https://github.com/famintt/OTTO/releases)。1.6.0 的 Windows 构建提供以下两种形式；本地产物和实际发布状态以发布记录为准：
+下载已发布版本请到 [Releases](https://github.com/famintt/OTTO/releases)。1.6.1 的 Windows 构建提供以下两种形式；本地产物和实际发布状态以发布记录为准：
 
 | 平台 | 资产 | 说明 |
 | --- | --- | --- |
-| Windows 10/11 x64 安装版 | `OTTO_1.6.0_x64-setup.exe` | 全新安装默认 `D:\Program Files\OTTO`；已有安装保留原位置，支持原位升级；TUN 需要管理员权限 |
-| Windows 10/11 x64 Portable | `OTTO_1.6.0_x64-portable.zip` | 解压到可写目录，运行 `OTTO.exe`；自带两个内核，数据存放在程序旁 `data/` |
+| Windows 10/11 x64 安装版 | `OTTO_1.6.1_x64-setup.exe` | 全新安装默认 `D:\Program Files\OTTO`；已有安装保留原位置，支持原位升级；TUN 需要管理员权限 |
+| Windows 10/11 x64 Portable | `OTTO_1.6.1_x64-portable.zip` | 解压到可写目录，运行 `OTTO.exe`；自带两个内核，数据存放在程序旁 `data/` |
 | macOS 11+ (Apple Silicon / Intel) | 历史 DMG / 对应架构自行构建 | 仅 mihomo；未做 Apple 公证；本次 Windows 验证不能替代 macOS 验收 |
 | Android 8.0+ arm64 | 历史 APK / ARM64 自行构建 | VPN 与升级兼容性仍需真机验收；Android 当前仅支持单个 Otter 节点 |
 
@@ -25,7 +25,7 @@ macOS 系统代理走 `networksetup` 提权。系统代理接管会记录原值�
 
 - **内核托管**:自动生成 `config.yaml`、拉起/停止 mihomo、stdout/stderr 实时转发到「日志」页、版本探测、内存与流量采样、看门狗自动重启(5 次退避)、退出时回收子进程
 - **首页仪表盘**:实时上/下行速度面积图(60 秒)、系统代理与 TUN 开关、出站模式(规则/全局/直连)、活跃连接数、流量环形统计、内核内存、启动时间、网络检测
-- **代理页**：显示当前启用订阅的策略组和节点；内核停止时可预选节点，启动后自动应用；内核运行时切换节点并测速；节点去重命名与生成的内核配置保持一致
+- **代理页**：显示当前启用订阅的策略组和节点；内核停止时可预选节点或直接测试延迟，启动后自动应用选择；测速最多并发 16 个节点，结果按订阅与代理组隔离；节点去重命名与生成的内核配置保持一致
 - **订阅页**：支持订阅 URL、单条分享链接、明文或 Base64 URI 列表、Clash YAML（`proxies:`）；支持多协议混合、持久化及手动更新。Clash 节点完整保留协议字段交给 mihomo；无法解析到可用节点的订阅会给出错误
 - **Otter 协议桥接（Windows / Android；macOS 当前不支持）**:mihomo 本身不支持 otter 的私有握手,OTTO 托管官方 `otter-client.exe` 作二级内核,把它开出的本地 SOCKS5 并入「Otter」出站,与其它协议共用分组与分流规则。**otter 节点完全由订阅驱动**:订阅里夹带的 `otter://` 链接会在导入/启用配置时自动识别并拉起(Windows 一条链接一个实例；Android 当前只支持单 Otter 节点，多节点明确拒绝),切换到不含 otter 的配置会自动停掉;设置页只展示二级内核状态,不再需要手工粘贴链接
 - **连接 / 规则 / 日志**:直接映射 mihomo 的 `/connections`、`/rules` 与日志流
@@ -53,7 +53,7 @@ macOS 系统代理走 `networksetup` 提权。系统代理接管会记录原值�
 
 ### 订阅格式
 
-支持以下订阅形式。导入后启用对应配置，即可在代理组页面查看节点；不必先启动内核才能选择节点。
+支持以下订阅形式。导入后启用对应配置，即可在代理组页面查看节点；不必先启动内核即可选择节点、测试延迟。Windows 停机测速使用独立内核，测试结束自动退出；Android 的 Otter 节点需要先启动主内核后测试。
 
 | 形式 | 例子 | 处理方式 |
 | --- | --- | --- |

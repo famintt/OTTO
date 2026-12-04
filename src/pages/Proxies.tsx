@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api, type ProxyNode } from "../ipc";
+import { api, on, type CoreStatus, type ProxyNode, type Settings } from "../ipc";
 import { Card } from "../components/ui";
 import { redactSensitiveUrls } from "../privacy";
 
@@ -7,65 +7,101 @@ export default function Proxies() {
   const [nodes, setNodes] = useState<ProxyNode[]>([]);
   const [loading, setLoading] = useState(true);
   const [running, setRunning] = useState(false);
-  const [testing, setTesting] = useState(false);
+  const [testing, setTesting] = useState<string | null>(null);
   const [selecting, setSelecting] = useState(false);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [tested, setTested] = useState<Set<string>>(new Set());
   const pending = useRef(false);
+  const requestId = useRef(0);
+  const settingsRevision = useRef(-1);
+  const session = useRef<string | null>(null);
+  const sessionKey = (status: CoreStatus) => JSON.stringify([status.running, status.pid, status.ctl_port]);
 
-  const readNodes = async () => {
+  const readNodes = async (request: number) => {
     const status = await api.coreStatus();
+    if (request !== requestId.current) return;
+    session.current = sessionKey(status);
     setRunning(status.running);
     // A live controller failure must never become an offline preview.
     const next = status.running ? await api.proxies() : await api.nodes();
+    if (request !== requestId.current) return;
     setNodes(next); setReady(true);
   };
 
   const load = async () => {
-    if (pending.current) return;
+    const request = ++requestId.current;
     pending.current = true;
-    setLoading(true); setReady(false); setError(null); setNodes([]); setTested(new Set());
-    try { await readNodes(); }
-    catch (e) { setError("代理列表读取失败：" + redactSensitiveUrls(String(e))); }
-    finally { pending.current = false; setLoading(false); }
+    setLoading(true); setReady(false); setTesting(null); setSelecting(false);
+    setError(null); setNodes([]); setTested(new Set());
+    try { await readNodes(request); }
+    catch (e) { if (request === requestId.current) setError("代理列表读取失败：" + redactSensitiveUrls(String(e))); }
+    finally { if (request === requestId.current) { pending.current = false; setLoading(false); } }
   };
-  useEffect(() => { void load(); }, []);
+  useEffect(() => {
+    let alive = true;
+    const stops: (() => void)[] = [];
+    const subscribe = async <T,>(event: string, apply: (value: T) => void) => {
+      try {
+        const stop = await on<T>(event, (value) => { if (alive) apply(value); });
+        if (!alive) stop?.(); else if (stop) stops.push(stop);
+      } catch (e) { if (alive) setError("代理状态订阅失败：" + redactSensitiveUrls(String(e))); }
+    };
+    void subscribe<Settings>("core://settings", (saved) => {
+      if (saved.revision <= settingsRevision.current) return;
+      settingsRevision.current = saved.revision;
+      void load();
+    });
+    void subscribe<CoreStatus>("core://status", (status) => {
+      if (sessionKey(status) !== session.current) void load();
+    });
+    void load();
+    return () => { alive = false; requestId.current++; stops.forEach((stop) => stop()); };
+  }, []);
 
-  const busy = loading || testing || selecting;
+  const busy = loading || testing !== null || selecting;
   const canSelect = ready && !busy;
   const nodeKey = (group: string, name: string) => JSON.stringify([group, name]);
 
   const select = async (node: ProxyNode) => {
     if (!canSelect || node.selectable === false || pending.current) return;
+    const request = ++requestId.current;
     pending.current = true;
     setSelecting(true); setError(null);
     try {
       await api.proxySelect(node.group, node.name);
-      setReady(false); setNodes([]);
-      try { await readNodes(); }
-      catch (e) { setError("节点切换已提交，但代理列表读取失败：" + redactSensitiveUrls(String(e))); }
-    } catch (e) { setError("节点选择失败：" + redactSensitiveUrls(String(e))); }
-    finally { pending.current = false; setSelecting(false); }
+      if (request !== requestId.current) return;
+      setReady(false); setNodes([]); setTested(new Set());
+      try { await readNodes(request); }
+      catch (e) { if (request === requestId.current) setError("节点切换已提交，但代理列表读取失败：" + redactSensitiveUrls(String(e))); }
+    } catch (e) { if (request === requestId.current) setError("节点选择失败：" + redactSensitiveUrls(String(e))); }
+    finally { if (request === requestId.current) { pending.current = false; setSelecting(false); } }
   };
 
   const groups = Array.from(new Set(nodes.map((n) => n.group)));
-  const isGroupKind = (k: string) => k === "Selector" || k === "URLTest" || k === "Fallback" || k === "LoadBalance" || k === "Direct";
-  const realNodes = new Set(nodes.filter((n) => !isGroupKind(n.kind) && n.name !== "自动选择").map((n) => n.name));
+  const isTestable = (n: ProxyNode) => !["selector", "urltest", "fallback", "loadbalance", "relay", "direct", "reject", "rejectdrop", "pass"].includes(n.kind.toLowerCase().replace(/-/g, ""))
+    && !["DIRECT", "REJECT"].includes(n.name);
+  const realNodes = new Set(nodes.filter(isTestable).map((n) => n.name));
 
   const testAll = async (group: string) => {
-    if (!running || !canSelect || pending.current) return;
+    if (!canSelect || pending.current) return;
+    const targets = new Set(nodes.filter((n) => n.group === group && isTestable(n)).map((n) => nodeKey(n.group, n.name)));
+    if (targets.size === 0) return;
+    const request = ++requestId.current;
     pending.current = true;
-    setTesting(true); setError(null);
+    setTesting(group); setError(null);
+    setTested((prev) => new Set([...prev].filter((key) => !targets.has(key))));
+    setNodes((prev) => prev.map((n) => n.group === group ? { ...n, delay: null } : n));
     try {
       const res = await api.proxyDelay(group);
-      setTested((prev) => new Set([...prev, ...res.map((r) => nodeKey(r.group, r.name))]));
-      setNodes((prev) => prev.map((n) => {
-        const hit = res.find((r) => r.group === n.group && r.name === n.name);
-        return hit ? { ...n, delay: hit.delay } : n;
-      }));
-    } catch (e) { setError("延迟测试失败：" + redactSensitiveUrls(String(e))); }
-    finally { pending.current = false; setTesting(false); }
+      if (request !== requestId.current) return;
+      const results = new Map(res.filter((r) => r.group === group && targets.has(nodeKey(r.group, r.name)))
+        .map((r) => [nodeKey(r.group, r.name), r]));
+      setTested((prev) => new Set([...prev, ...results.keys()]));
+      setNodes((prev) => prev.map((n) => n.group === group ? { ...n, delay: results.get(nodeKey(n.group, n.name))?.delay ?? null } : n));
+      if (results.size < targets.size) setError("延迟测试未返回部分节点的结果，请刷新节点后重试。");
+    } catch (e) { if (request === requestId.current) setError("延迟测试失败：" + redactSensitiveUrls(String(e))); }
+    finally { if (request === requestId.current) { pending.current = false; setTesting(null); } }
   };
 
   return (
@@ -89,8 +125,8 @@ export default function Proxies() {
           <div className="card-head">
             <span className="card-title">{g}</span>
             <span className="grow" />
-            <button className="btn ghost" disabled={!running || !canSelect} onClick={() => void testAll(g)}>
-              {testing ? "测速中…" : "延迟测试"}
+            <button className="btn ghost" disabled={!canSelect || !nodes.some((n) => n.group === g && isTestable(n))} onClick={() => void testAll(g)}>
+              {testing === g ? "测速中…" : "延迟测试"}
             </button>
           </div>
           <div className="list">
