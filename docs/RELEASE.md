@@ -52,6 +52,20 @@ python scripts/release_tools.py sources
 
 `assemble` 再次检查生产配置、信任清单及法律/源码材料，要求唯一非空产物；已有候选目录会拒绝覆盖。目录包含包、legal/、两份清单、发布说明、候选记录和 SHA256SUMS。输出哈希用于校验最终分发完整性，不能取代上游下载信任。候选记录标为 `candidate-not-published`，不要将它改称已发布。
 
+## Windows 1.6.2（Otter 多实例修复）
+
+1.6.1 在真实环境暴露两处问题，1.6.2 修正并保留既有标签：
+
+- Otter 节点延迟测试失败：otter-client import 无论 --socks 指定什么，都会把 admin_listen 写成固定默认端口 127.0.0.1:38881；多节点同时启动时只有第一个能绑定，其余立刻以 10048（地址已占用）退出，界面报 Otter N 启动后立即退出(退出码 1)。现在 import 之后把配置改成 enable_admin = false 并写入独占 admin 端口（OTTO 不使用 admin 接口），启动失败时错误信息附带子进程最后一行输出。
+- 安装/升级无法卸载：旧版卸载器删不掉正在运行的 OTTO.exe，安装器只报 无法卸载!。现在 GUIINIT/PREINSTALL 先 taskkill（先礼貌关闭，10 秒后强制）再卸载/安装；PREINSTALL 同时清理目标目录残留的 portable.flag、portable-build.json、Portable-Readme.txt，避免安装版被当成便携版往程序目录写数据（data 目录保留不动）。
+
+构建命令（本轮本地 candidate）:
+
+```bash
+npm exec --yes --package=pnpm@9.15.9 -- pnpm tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis -- --locked
+python scripts/build_windows_portable.py --output-dir release-candidate/windows-1.6.2
+```
+
 ## Windows 1.6.1 本地构建与 Portable
 
 准备好真实 `core/mihomo.exe`、`core/otter-client.exe` 和法律/源码记录后，在 Windows x64 + MSVC + WebView2 上执行：

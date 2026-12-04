@@ -10,6 +10,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,8 @@ fn exe_name() -> &'static str {
     if cfg!(windows) { "otter-client.exe" } else { "otter-client" }
 }
 const BASE_SOCKS_PORT: u16 = 17800;
+/// otter-client 的 admin 端口：import 会写死默认值，必须由这里改成独占端口。
+const BASE_ADMIN_PORT: u16 = 18300;
 static OTTER_OPERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn bundled_candidates(dir: &Path) -> Vec<PathBuf> {
@@ -174,9 +177,26 @@ pub fn status_of(state: &AppState) -> OtterStatus {
 }
 
 fn spawn_pipe(app: AppHandle, pipe: impl std::io::Read + Send + 'static) {
+    spawn_pipe_capture(app, pipe, Arc::new(Mutex::new(Vec::new())));
+}
+
+/// 既写日志环，也保留最近若干行，启动失败时才能给出真实原因。
+fn spawn_pipe_capture(
+    app: AppHandle,
+    pipe: impl std::io::Read + Send + 'static,
+    sink: Arc<Mutex<Vec<String>>>,
+) {
     std::thread::spawn(move || {
         let reader = BufReader::new(pipe);
         for line in reader.lines().map_while(Result::ok) {
+            {
+                let mut kept = sink.lock().unwrap();
+                kept.push(line.clone());
+                let over = kept.len().saturating_sub(40);
+                if over > 0 {
+                    kept.drain(0..over);
+                }
+            }
             let st = app.state::<AppState>();
             let msg = format!("[otter] {line}");
             let level = if line.to_lowercase().contains("error") { "error" } else { "info" };
@@ -187,6 +207,34 @@ fn spawn_pipe(app: AppHandle, pipe: impl std::io::Read + Send + 'static) {
             );
         }
     });
+}
+
+fn sink_tail(sink: &Arc<Mutex<Vec<String>>>) -> String {
+    let kept = sink.lock().unwrap();
+    let text = kept.iter().rev().find(|l| !l.trim().is_empty()).cloned().unwrap_or_default();
+    text.trim().chars().take(200).collect()
+}
+
+/// otter-client 的 `import` 不看 --socks 指定的端口，永远把 admin_listen 写成固定默认值
+/// (127.0.0.1:38881)。多节点同时启动时只有第一个能绑上，其余立刻以 10048(地址已占用)退出，
+/// 界面表现为 “Otter N 启动后立即退出(退出码 1)”。OTTO 不使用 admin 接口，
+/// 因此这里关掉 admin，并写一个独占端口兜底旧版本。
+fn neutralize_admin(config: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(config).map_err(|e| format!("读取 otter 配置失败: {e}"))?;
+    let admin_port = crate::core::pick_port(BASE_ADMIN_PORT, 400);
+    let mut out = String::with_capacity(text.len() + 32);
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("enable_admin") {
+            out.push_str("enable_admin = false\n");
+        } else if trimmed.starts_with("admin_listen") {
+            out.push_str(&format!("admin_listen = \"127.0.0.1:{admin_port}\"\n"));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    std::fs::write(config, out).map_err(|e| format!("写入 otter 配置失败: {e}"))
 }
 
 /// Android:走官方 `otter_android` JNI 库,进程内起本地 SOCKS(没有可执行文件)
@@ -258,6 +306,7 @@ fn start_one(
         );
         return Err(format!("{name} 链接解析失败:{}", last_line(&text)));
     }
+    neutralize_admin(&dir.join(&file))?;
 
     let mut child = cmd(exe)
         .arg("run")
@@ -270,11 +319,12 @@ fn start_one(
         .spawn()
         .map_err(|e| format!("启动 otter-client 失败: {e}"))?;
     let pid = child.id();
+    let sink: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     if let Some(o) = child.stdout.take() {
-        spawn_pipe(app.clone(), o);
+        spawn_pipe_capture(app.clone(), o, sink.clone());
     }
     if let Some(e) = child.stderr.take() {
-        spawn_pipe(app.clone(), e);
+        spawn_pipe_capture(app.clone(), e, sink.clone());
     }
 
     let deadline = Instant::now() + Duration::from_secs(12);
@@ -285,7 +335,12 @@ fn start_one(
         }
         match child.try_wait() {
             Ok(Some(code)) => {
-                return Err(format!("{name} 启动后立即退出(退出码 {code:?}),请查看日志页"));
+                let tail = sink_tail(&sink);
+                return Err(if tail.is_empty() {
+                    format!("{name} 启动后立即退出(退出码 {code:?}),请查看日志页")
+                } else {
+                    format!("{name} 启动后立即退出(退出码 {code:?}):{tail}")
+                });
             }
             Ok(None) => {}
             Err(e) => {
@@ -547,5 +602,33 @@ mod tests {
         assert!(!start.contains("else socksPort"));
         assert!(kotlin.contains("fun isActive(socksPort: Int): Boolean"));
         assert!(kotlin.contains("OtterProxy.getPort(handle) == socksPort"));
+    }
+
+    #[test]
+    fn otter_admin_port_is_disabled_and_rewritten() {
+        let dir = std::env::temp_dir().join(format!("otto-otter-admin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("client-1.toml");
+        std::fs::write(
+            &file,
+            r#"server = "127.0.0.1:443"
+socks_listen = "127.0.0.1:17800"
+admin_listen = "127.0.0.1:38881"
+enable_admin = true
+"#,
+        )
+        .unwrap();
+        neutralize_admin(&file).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("enable_admin = false"), "{text}");
+        assert!(!text.contains("38881"), "{text}");
+        assert!(text.contains(r#"socks_listen = "127.0.0.1:17800""#), "{text}");
+        assert!(text.contains(r#"server = "127.0.0.1:443""#), "{text}");
+        // 幂等：再执行一次仍然关闭 admin
+        neutralize_admin(&file).unwrap();
+        let again = std::fs::read_to_string(&file).unwrap();
+        assert!(again.contains("enable_admin = false"), "{again}");
+        assert!(!again.contains("38881"), "{again}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

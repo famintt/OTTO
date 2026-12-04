@@ -9,11 +9,47 @@ Var OttoInstallDirInitialized
 Var OttoPreviousDir
 Var OttoMigrationExitCode
 
+; 安装/升级前先让正在运行的实例退出：否则旧版卸载器删不掉被占用的 OTTO.exe，
+; 用户只会看到 无法卸载!。先发 WM_CLOSE 让应用自己停掉 mihomo/otter 子进程，
+; 10 秒后仍在运行才强制结束进程树。taskkill 无匹配进程时退出码非 0，可直接跳过。
+Function OttoStopRunningApp
+  Push $0
+  Push $1
+  Push $2
+  nsExec::ExecToStack taskkill /IM OTTO.exe
+  Pop $0
+  Pop $1
+  ${If} $0 == "0"
+    StrCpy $1 0
+    ${Do}
+      Sleep 500
+      IntOp $1 $1 + 1
+      nsExec::ExecToStack taskkill /IM OTTO.exe
+      Pop $0
+      Pop $2
+      ${If} $0 != "0"
+        ${ExitDo}
+      ${EndIf}
+    ${LoopWhile} $1 < 20
+    ${If} $0 == "0"
+      DetailPrint OTTO-did-not-exit-force-killing-tree
+      nsExec::ExecToStack taskkill /IM OTTO.exe /F /T
+      Pop $0
+      Pop $2
+      Sleep 800
+    ${EndIf}
+  ${EndIf}
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
 ; Tauri includes this file before it declares its variables/constants. Define
 ; functions in this supported, top-level hook so CmdLineInstallDir is available.
 !macro NSIS_HOOK_PREFINISHPAGE
 Function OttoInitializeInstallDir
   StrCpy $OttoInstallDirInitialized 1
+  Call OttoStopRunningApp
   ; Never replace an explicitly chosen /D= destination (including spaces).
   ${If} $CmdLineInstallDir != ""
     Return
@@ -81,6 +117,14 @@ FunctionEnd
   ; Tauri's SetOutPath precedes PREINSTALL. Reset it if silent mode selected
   ; our default, otherwise File would still extract into the previous path.
   SetOutPath "$INSTDIR"
+  ; 若该目录残留 Portable 标记，安装版会以便携模式把数据写进程序目录（普通用户不可写）。
+  ; 只清理标记与打包元数据，data 与 legal 等已解压内容原样保留。
+  ${If} ${FileExists} "$INSTDIR\portable.flag"
+    DetailPrint "Removing leftover Portable marker files"
+    Delete "$INSTDIR\portable.flag"
+    Delete "$INSTDIR\portable-build.json"
+    Delete "$INSTDIR\Portable-Readme.txt"
+  ${EndIf}
 !macroend
 
 !endif
