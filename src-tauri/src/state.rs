@@ -200,6 +200,14 @@ impl AppState {
         self.profiles.lock().unwrap().iter().find(|p| p.id == active).cloned()
     }
 
+    /// 当前配置若是 Clash 格式,取出其 proxies 条目
+    pub fn active_clash_proxies(&self) -> Vec<serde_yaml::Value> {
+        self.active_profile()
+            .and_then(|p| p.clash_yaml)
+            .map(|body| crate::proxy::clash_proxies(&body))
+            .unwrap_or_default()
+    }
+
     /// 解析后的节点列表(已去重命名)
     pub fn active_nodes(&self) -> Vec<crate::proxy::Node> {
         let mut nodes: Vec<crate::proxy::Node> = self

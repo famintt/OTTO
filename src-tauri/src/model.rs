@@ -126,6 +126,9 @@ pub struct Profile {
     /// 该订阅里夹带的 otter:// 链接(交给 otter-client 二级内核)
     #[serde(default)]
     pub otter_links: Vec<String>,
+    /// 订阅本身是 Clash 配置(YAML)时保存正文,启动时解析其中的 proxies
+    #[serde(default)]
+    pub clash_yaml: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -39,7 +39,7 @@ export default function Profiles() {
           <button className="btn primary" onClick={add} disabled={busy}>{busy ? "导入中…" : "导入"}</button>
         </div>
         <div className="hint" style={{ marginTop: 8 }}>
-          支持 TUIC / Snell / AnyTLS / VLESS(含 Reality、WS、gRPC),以及 otter:// 节点(订阅里夹带的会自动拉起 otter 二级内核)。其他协议会被自动跳过。
+          支持 TUIC / Snell / AnyTLS / VLESS(含 Reality、WS、gRPC)与 Clash 格式订阅(?format=clash,proxies 原样交给内核,vmess/hysteria2/ss 等也能用),以及 otter:// 节点(订阅里夹带的会自动拉起 otter 二级内核)。
         </div>
         {err ? <div className="hint" style={{ color: "var(--err)", marginTop: 8 }}>{err}</div> : null}
       </Card>

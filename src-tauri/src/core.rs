@@ -131,6 +131,7 @@ pub fn start_inner(app: &AppHandle, state: &AppState, reset_restarts: bool) -> R
         eff.ctl_port = ctl;
     }
     let nodes = state.active_nodes();
+    let clash = state.active_clash_proxies();
     let cfg = state.work.join("config.yaml");
     let otter = crate::otter::socks_list(state);
 
@@ -157,7 +158,7 @@ pub fn start_inner(app: &AppHandle, state: &AppState, reset_restarts: bool) -> R
 
     std::fs::write(
         &cfg,
-        crate::proxy::build_config_full(&eff, &nodes, &otter, tun_fd),
+        crate::proxy::build_config_full(&eff, &nodes, &clash, &otter, tun_fd),
     )
     .map_err(|e| format!("写入配置失败: {e}"))?;
     if let Err(e) = validate_config(&exe, &state.work, &cfg) {

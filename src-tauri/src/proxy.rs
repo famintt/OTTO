@@ -424,6 +424,35 @@ pub fn otter_uris(body: &str) -> Vec<String> {
         .collect()
 }
 
+/// 订阅正文是 Clash 配置(YAML)时,取出 proxies 列表(字段原样保留,交给内核解释)
+pub fn clash_proxies(body: &str) -> Vec<Value> {
+    let direct = clash_proxies_of(body);
+    if !direct.is_empty() {
+        return direct;
+    }
+    // 有些机场把整份 Clash 配置 base64 之后再返回
+    match b64_decode(body.trim()) {
+        Some(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => clash_proxies_of(&text),
+            Err(_) => Vec::new(),
+        },
+        None => Vec::new(),
+    }
+}
+
+fn clash_proxies_of(body: &str) -> Vec<Value> {
+    let Ok(value) = serde_yaml::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let Some(map) = value.as_mapping() else {
+        return Vec::new();
+    };
+    match map.get(&s("proxies")) {
+        Some(Value::Sequence(seq)) => seq.iter().filter(|v| v.is_mapping()).cloned().collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// 同一订阅里重名节点加序号,避免 mihomo 报错
 pub fn dedupe(nodes: &mut [Node]) {
     let mut seen: Vec<String> = Vec::new();
@@ -444,13 +473,16 @@ pub fn dedupe(nodes: &mut [Node]) {
 /// `otter` 里每项 (名称, 本地端口) 追加一条指向 otter-client 的 socks5 出站,
 /// 让 otter 节点与常规协议共用同一套分组/规则。
 pub fn build_config(settings: &Settings, nodes: &[Node], otter: &[(String, u16)]) -> String {
-    build_config_full(settings, nodes, otter, None)
+    build_config_full(settings, nodes, &[], otter, None)
 }
 
+/// `clash` 是 Clash 格式订阅(?format=clash)里 proxies 列表的条目,原样并入生成的配置,
+/// 这样 vmess/hysteria2/ss 等本客户端不解析的协议也能交给内核处理。
 /// `tun_fd` 有值表示虚拟网卡接口由外部(Android VpnService)建好,内核直接用这个 fd
 pub fn build_config_full(
     settings: &Settings,
     nodes: &[Node],
+    clash: &[Value],
     otter: &[(String, u16)],
     tun_fd: Option<i32>,
 ) -> String {
@@ -525,6 +557,26 @@ pub fn build_config_full(
         body.insert(s("name"), s(&n.name));
         names.push(s(&n.name));
         proxies.push(Value::Mapping(body));
+    }
+    // Clash 订阅来的节点原样并入(名称冲突时加序号,避免内核报错)
+    for p in clash {
+        let mut item = p.clone();
+        if let Some(m) = item.as_mapping_mut() {
+            let raw = m
+                .get(&s("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("节点")
+                .to_string();
+            let mut candidate = raw.clone();
+            let mut i = 2;
+            while names.iter().any(|v| v.as_str() == Some(candidate.as_str())) {
+                candidate = format!("{} {}", raw, i);
+                i += 1;
+            }
+            m.insert(s("name"), s(&candidate));
+            names.push(s(&candidate));
+        }
+        proxies.push(item);
     }
     for (name, port) in otter {
         let mut ot = Mapping::new();
@@ -653,6 +705,71 @@ mod tests {
         assert_eq!(v["version"], 4);
         assert_eq!(v["obfs-opts"]["mode"], "http");
         assert_eq!(v["obfs-opts"]["host"], "bing.com");
+    }
+
+    const CLASH: &str = r#"
+mixed-port: 7890
+proxies:
+  - name: "HK 01"
+    type: vless
+    server: hk.example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    network: ws
+    ws-opts:
+      path: /ws
+  - name: "JP 02"
+    type: hysteria2
+    server: jp.example.com
+    port: 8443
+    password: pw
+  - name: "HK 01"
+    type: trojan
+    server: us.example.com
+    port: 443
+    password: pw2
+proxy-groups:
+  - name: 自定义组
+    type: select
+    proxies: ["HK 01"]
+rules:
+  - MATCH,DIRECT
+"#;
+
+    #[test]
+    fn clash_subscription_supported() {
+        // Clash 格式订阅(?format=clash):proxies 原样并入,协议由内核解释
+        let clash = clash_proxies(CLASH);
+        assert_eq!(clash.len(), 3);
+        let settings = Settings { ctl_secret: "testsecret".into(), ..Default::default() };
+        let text = build_config_full(&settings, &[], &clash, &[("Otter".to_string(), 17800)], None);
+        let val: serde_yaml::Value = serde_yaml::from_str(&text).expect("生成的 YAML 必须可解析");
+        let proxies = val["proxies"].as_sequence().expect("proxies 应为数组");
+        assert_eq!(proxies.len(), 4, "3 个 Clash 节点 + 1 个 otter 出站");
+        let types: Vec<String> = proxies
+            .iter()
+            .map(|p| p["type"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(types, vec!["vless", "hysteria2", "trojan", "socks5"]);
+        // 字段原样保留
+        assert_eq!(proxies[0]["ws-opts"]["path"].as_str().unwrap(), "/ws");
+        assert_eq!(proxies[1]["password"].as_str().unwrap(), "pw");
+        // 重名节点自动加序号
+        assert_eq!(proxies[2]["name"].as_str().unwrap(), "HK 01 2");
+        let names: Vec<&str> = proxies.iter().map(|p| p["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["HK 01", "JP 02", "HK 01 2", "Otter"]);
+        // 全部进两个分组
+        let groups = val["proxy-groups"].as_sequence().unwrap();
+        for g in groups {
+            let list: Vec<&str> = g["proxies"].as_sequence().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+            assert!(list.contains(&"HK 01 2"));
+            assert!(list.contains(&"Otter"));
+        }
+        if let Some(dir) = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+            let _ = std::fs::create_dir_all(dir.join(".logs"));
+            let _ = std::fs::write(dir.join(".logs/test-clash.yaml"), &text);
+        }
     }
 
     #[test]

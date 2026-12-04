@@ -69,6 +69,8 @@ export interface Profile {
   updated_at: number;
   nodes?: string[];
   otter_links?: string[];
+  /** 订阅是 Clash 配置时保存的原文(仅后端使用) */
+  clash_yaml?: string | null;
 }
 
 export interface LogLine { ts: number; level: string; msg: string; }

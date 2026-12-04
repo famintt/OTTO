@@ -223,26 +223,49 @@ async fn profile_add(
         return Err("链接为空".into());
     }
     let lower = link.to_ascii_lowercase();
-    let (kind, name, url, nodes, otter_links) =
+    let (kind, name, url, nodes, otter_links, clash_yaml) =
         if lower.starts_with("http://") || lower.starts_with("https://") {
             let body = fetch_subscription(&link).await?;
             let uris = proxy::supported_uris(&body);
             let otter_links = proxy::otter_uris(&body);
-            if uris.is_empty() && otter_links.is_empty() {
-                return Err("订阅里没有可识别的节点(tuic/snell/anytls/vless/trojan、otter)".into());
+            let clash = proxy::clash_proxies(&body);
+            if uris.is_empty() && otter_links.is_empty() && clash.is_empty() {
+                let hint = if body.contains("\"outbounds\"") || body.contains("\"type\":\"selector\"") {
+                    "这份是 sing-box 格式,请在订阅链接后加 ?format=clash 再导入"
+                } else if body.trim_start().starts_with('{') {
+                    "返回的是 JSON,不是节点列表;请确认链接是订阅地址(带 token)"
+                } else {
+                    "订阅里没有可识别的节点(tuic/snell/anytls/vless/trojan、otter,或 Clash 配置的 proxies 列表)"
+                };
+                return Err(hint.to_string());
             }
             let host = link.split('/').nth(2).unwrap_or("订阅").to_string();
-            let mut name = format!("{} · {} 节点", host, uris.len());
+            let mut name = format!("{} · {} 节点", host, uris.len() + clash.len());
             if !otter_links.is_empty() {
                 name.push_str(&format!(" + {} otter", otter_links.len()));
             }
-            ("remote".to_string(), name, Some(link.clone()), uris, otter_links)
+            let clash_yaml = if clash.is_empty() { None } else { Some(body.clone()) };
+            (
+                "remote".to_string(),
+                name,
+                Some(link.clone()),
+                uris,
+                otter_links,
+                clash_yaml,
+            )
         } else if lower.starts_with("otter://") {
-            ("local".to_string(), "Otter 节点".to_string(), None, Vec::new(), vec![link.clone()])
+            (
+                "local".to_string(),
+                "Otter 节点".to_string(),
+                None,
+                Vec::new(),
+                vec![link.clone()],
+                None,
+            )
         } else if lower.contains("://") {
             let node = proxy::parse_uri(&link)?;
             let name = node.name.clone();
-            ("local".to_string(), name, None, vec![link.clone()], Vec::new())
+            ("local".to_string(), name, None, vec![link.clone()], Vec::new(), None)
         } else {
             return Err(
                 "无法识别:需要 http(s) 订阅链接,或 tuic/snell/anytls/vless/trojan/otter 节点链接".into(),
@@ -254,10 +277,12 @@ async fn profile_add(
         name,
         kind,
         url,
-        node_count: nodes.len() as u32,
+        node_count: (nodes.len() + clash_yaml.as_deref().map(|b| proxy::clash_proxies(b).len()).unwrap_or(0))
+            as u32,
         updated_at: chrono::Utc::now().timestamp(),
         nodes,
         otter_links,
+        clash_yaml,
     };
     {
         let mut list = state.profiles.lock().unwrap();
@@ -297,19 +322,21 @@ async fn profile_refresh(
     let body = fetch_subscription(&url).await?;
     let uris = proxy::supported_uris(&body);
     let otter_links = proxy::otter_uris(&body);
-    if uris.is_empty() && otter_links.is_empty() {
+    let clash = proxy::clash_proxies(&body);
+    if uris.is_empty() && otter_links.is_empty() && clash.is_empty() {
         return Err("订阅里没有可识别的节点".into());
     }
     let mut updated = existing.clone();
     let host = url.split('/').nth(2).unwrap_or("订阅").to_string();
-    let mut name = format!("{} · {} 节点", host, uris.len());
+    let mut name = format!("{} · {} 节点", host, uris.len() + clash.len());
     if !otter_links.is_empty() {
         name.push_str(&format!(" + {} otter", otter_links.len()));
     }
     updated.name = name;
-    updated.node_count = uris.len() as u32;
+    updated.node_count = (uris.len() + clash.len()) as u32;
     updated.nodes = uris;
     updated.otter_links = otter_links;
+    updated.clash_yaml = if clash.is_empty() { None } else { Some(body.clone()) };
     updated.updated_at = chrono::Utc::now().timestamp();
     {
         let mut list = state.profiles.lock().unwrap();
