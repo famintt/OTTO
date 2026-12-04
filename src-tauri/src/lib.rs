@@ -1,12 +1,14 @@
 
 mod autostart;
 mod core;
+pub mod lifecycle;
 mod model;
 mod otter;
 #[cfg(target_os = "android")]
 mod otter_android;
 mod proxy;
 mod state;
+pub mod storage;
 mod sysproxy;
 mod vpn;
 
@@ -30,48 +32,26 @@ fn otter_exe(state: State<AppState>) -> Option<String> {
     otter::exe_path(&state).map(|p| p.display().to_string())
 }
 
-/// 让 otter 实例与「当前配置里夹带的 otter 节点」保持一致
-fn apply_otter(app: &AppHandle, state: &AppState) {
-    let links = state.active_otter_links();
-    if links.is_empty() {
-        if otter::status_of(state).running {
-            otter::stop(app, state);
-        }
-        return;
-    }
-    // 桌面端需要 otter-client 可执行文件;Android 走官方 JNI 库,不需要
-    #[cfg(not(target_os = "android"))]
-    if otter::exe_path(state).is_none() {
-        state.push_log("warning", "未找到 otter-client.exe,otter 节点不可用");
-        return;
-    }
-    match otter::start_all(app, state, &links) {
-        Ok(s) => state.push_log(
-            "info",
-            format!("Otter 已就绪:{} 个节点(本地 SOCKS {})", s.count, s.socks_port),
-        ),
-        Err(e) => state.push_log("warning", format!("Otter 启动失败: {e}")),
-    }
-}
-
 #[tauri::command]
 fn core_start(app: AppHandle, state: State<AppState>) -> Result<CoreStatus, String> {
-    core::start(&app, &state)
+    let intent = core::begin_start_intent(&state);
+    let _mutation = state.mutation.lock().unwrap();
+    core::start_with_intent(&app, &state, intent)
 }
 
 #[tauri::command]
-fn core_stop(app: AppHandle, state: State<AppState>) -> CoreStatus {
-    let st = core::stop(&state);
-    let _ = app.emit("core://status", st.clone());
-    st
+fn core_stop(app: AppHandle, state: State<AppState>) -> Result<CoreStatus, String> {
+    let result = core::stop_result(&state);
+    let _ = app.emit("core://status", core::status_of(&state));
+    let _ = app.emit("otter://status", otter::status_of(&state));
+    result
 }
 
 #[tauri::command]
 fn core_restart(app: AppHandle, state: State<AppState>) -> Result<CoreStatus, String> {
-    core::stop(&state);
-    let st = core::start(&app, &state)?;
-    let _ = app.emit("core://status", st.clone());
-    Ok(st)
+    let intent = core::begin_start_intent(&state);
+    let _mutation = state.mutation.lock().unwrap();
+    core::restart_with_intent(&app, &state, intent)
 }
 
 #[tauri::command]
@@ -94,73 +74,88 @@ fn settings_get(state: State<AppState>) -> Settings {
 }
 
 #[tauri::command]
-fn settings_set(
-    app: AppHandle,
-    state: State<AppState>,
-    settings: Settings,
-) -> Result<Settings, String> {
-    let old = state.settings();
-    {
-        let mut cur = state.settings.lock().unwrap();
-        let secret = cur.ctl_secret.clone();
-        *cur = settings;
-        if cur.ctl_secret.is_empty() {
-            cur.ctl_secret = secret;
-        }
-    }
-    state.save_settings();
-    let s = state.settings();
-    if old.autostart != s.autostart {
-        if let Err(e) = autostart::set(s.autostart) {
-            state.push_log("error", format!("开机自启设置失败: {e}"));
-        } else {
-            state.push_log("info", if s.autostart { "已开启开机自启" } else { "已关闭开机自启" });
-        }
-    }
-    let _ = app.emit("core://settings", s.clone());
-    // 影响内核的字段变化 → 重载内核配置
-    let net_changed = old.mixed_port != s.mixed_port
-        || old.ctl_port != s.ctl_port
-        || old.allow_lan != s.allow_lan
-        || old.ipv6 != s.ipv6
-        || old.mode != s.mode
-        || old.tun != s.tun
-        || old.log_level != s.log_level
-        || old.test_url != s.test_url;
-    if net_changed && core::status_of(&state).running {
-        reload_core(&app, &state);
-    }
-    Ok(s)
+fn settings_set(app: AppHandle, state: State<AppState>, settings: Settings) -> Result<Settings, String> {
+    let _mutation = state.mutation.lock().unwrap();
+    let profiles = state.profiles.lock().unwrap().clone();
+    apply_configuration(&app, &state, settings, profiles, false)
 }
 
-fn reload_core(app: &AppHandle, state: &AppState) {
-    if !core::status_of(state).running {
-        return;
+/// Caller holds mutation; candidates remain private until runtime application and disk commit succeed.
+fn apply_configuration(
+    app: &AppHandle, state: &AppState, wanted: Settings, profiles: Vec<Profile>, force_reload: bool,
+) -> Result<Settings, String> {
+    let old = state.settings();
+    let wanted = storage::next_settings(&old, wanted)?;
+    if wanted.active_profile != 0 && !profiles.iter().any(|profile| profile.id == wanted.active_profile) {
+        return Err("选中的配置不存在".into());
     }
-    core::stop(state);
-    match core::start(app, state) {
-        Ok(st) => {
-            let _ = app.emit("core://status", st);
-        }
-        Err(e) => {
-            state.push_log("error", format!("重载内核失败: {e}"));
-            let _ = app.emit("core://status", core::status_of(state));
-        }
+    let running = core::status_of(state).running;
+    let net_changed = force_reload || old.mixed_port != wanted.mixed_port || old.ctl_port != wanted.ctl_port
+        || old.ctl_secret != wanted.ctl_secret || old.active_profile != wanted.active_profile
+        || old.allow_lan != wanted.allow_lan || old.ipv6 != wanted.ipv6 || old.mode != wanted.mode
+        || old.tun != wanted.tun || old.log_level != wanted.log_level || old.test_url != wanted.test_url;
+    let current_generation = state.generation.load(std::sync::atomic::Ordering::SeqCst);
+    let prepared = if running && net_changed { Some(core::prepare_configuration(state, &wanted, &profiles)?) } else { None };
+    // Rollback is conditional on the applied session, never on a new intent captured after failure.
+    let applied_generation = prepared.as_ref().map(core::prepared_result_generation).unwrap_or(current_generation);
+    let proxy_changed = old.sys_proxy != wanted.sys_proxy;
+    let autostart_changed = old.autostart != wanted.autostart;
+    let result = storage::commit_change(
+        || {
+            if let Some(prepared) = prepared { core::restart_prepared(app, state, prepared)?; }
+            else if proxy_changed {
+                if !wanted.sys_proxy || running {
+                    core::set_system_proxy(state, wanted.sys_proxy, Some(applied_generation))?;
+                }
+            }
+            if autostart_changed { autostart::set(wanted.autostart)?; }
+            Ok(())
+        },
+        || state.persist_document(&wanted, &profiles),
+        |failure| {
+            let mut errors = Vec::new();
+            let cancelled = core::is_cancelled_error(failure)
+                || state.generation.load(std::sync::atomic::Ordering::SeqCst) != applied_generation;
+            if running && net_changed && !cancelled {
+                if let Err(e) = core::rollback_with_settings(app, state, &old, applied_generation) {
+                    if !core::is_cancelled_error(&e) { errors.push(e); }
+                }
+            } else if proxy_changed && !cancelled {
+                if let Err(e) = core::set_system_proxy(state, old.sys_proxy && running, Some(applied_generation)) {
+                    if !core::is_cancelled_error(&e) { errors.push(e); }
+                }
+            }
+            if autostart_changed {
+                if let Err(e) = autostart::set(old.autostart) { errors.push(e); }
+            }
+            if errors.is_empty() { Ok(()) } else { Err(errors.join("；")) }
+        },
+    );
+    if let Err(error) = result {
+        state.push_log("error", error.clone());
+        let _ = app.emit("core://settings", old);
+        let _ = app.emit("core://status", core::status_of(state));
+        return Err(error);
     }
+    *state.settings.lock().unwrap() = wanted.clone();
+    *state.profiles.lock().unwrap() = profiles;
+    let _ = app.emit("core://settings", wanted.clone());
+    Ok(wanted)
 }
 
 #[tauri::command]
 async fn proxies_list(state: State<'_, AppState>) -> Result<Vec<ProxyNode>, String> {
-    core::proxies(&state).await.or_else(|_| Ok(Vec::new()))
+    core::proxies(&state).await
 }
 
 #[tauri::command]
 async fn proxy_select(
+    app: AppHandle,
     state: State<'_, AppState>,
     group: String,
     name: String,
 ) -> Result<(), String> {
-    core::select_proxy(&state, &group, &name).await
+    core::select_proxy(&app, &state, &group, &name).await
 }
 
 #[tauri::command]
@@ -169,22 +164,11 @@ async fn proxy_delay(
     group: Option<String>,
 ) -> Result<Vec<ProxyNode>, String> {
     let group = group.unwrap_or_else(|| "节点选择".to_string());
-    let list = core::proxies(&state).await.unwrap_or_default();
-    let names: Vec<String> = list
-        .iter()
-        .filter(|n| n.group == group && n.name != "DIRECT")
-        .map(|n| n.name.clone())
-        .collect::<Vec<_>>();
+    let list = core::proxies(&state).await?;
     let mut out = Vec::new();
-    for name in names {
-        let delay = core::delay_test(&state, &name).await;
-        out.push(ProxyNode {
-            name,
-            kind: String::new(),
-            group: group.clone(),
-            delay,
-            selected: false,
-        });
+    for mut node in list.into_iter().filter(|node| node.group == group && node.name != "DIRECT") {
+        node.delay = core::delay_test(&state, &node.name).await;
+        out.push(node);
     }
     Ok(out)
 }
@@ -195,20 +179,41 @@ fn profiles_list(state: State<AppState>) -> Vec<Profile> {
 }
 
 async fn fetch_subscription(url: &str) -> Result<String, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "订阅 URL 无效")?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none()
+        || !parsed.username().is_empty() || parsed.password().is_some() || url.len() > 8192 {
+        return Err("订阅必须为不含用户名密码的 HTTP(S) URL，且不超过 8192 字节".into());
+    }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(25))
-        .user_agent("OTTO/1.0 (clash-meta)")
-        .build()
-        .map_err(|e| e.to_string())?;
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("订阅下载失败: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("订阅返回 {}", resp.status()));
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 3 { return attempt.error("redirect budget exceeded"); }
+            if !attempt.url().username().is_empty() || attempt.url().password().is_some()
+                || (attempt.previous().iter().any(|url| url.scheme() == "https") && attempt.url().scheme() != "https") {
+                return attempt.error("unsafe redirect");
+            }
+            attempt.follow()
+        }))
+        .user_agent(concat!("OTTO/", env!("CARGO_PKG_VERSION"), " (clash-meta)"))
+        .build().map_err(|_| "无法创建订阅下载客户端")?;
+    // Never include reqwest errors: their Display may contain subscription credentials/tokens.
+    let mut response = client.get(parsed).send().await.map_err(|_| "订阅下载失败，请检查网络、证书或重定向")?;
+    if !response.status().is_success() { return Err(format!("订阅返回 HTTP {}", response.status().as_u16())); }
+    if response.content_length().map(|length| length > proxy::MAX_SUBSCRIPTION_BYTES as u64).unwrap_or(false) {
+        return Err("订阅超过 4 MiB 下载预算".into());
     }
-    resp.text().await.map_err(|e| e.to_string())
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "读取订阅失败，请检查网络")? {
+        if bytes.len().checked_add(chunk.len()).filter(|size| *size <= proxy::MAX_SUBSCRIPTION_BYTES).is_none() {
+            return Err("订阅超过 4 MiB 下载预算".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(|_| "订阅必须使用有效 UTF-8 编码".into())
+}
+
+fn subscription_host(url: &str) -> String {
+    reqwest::Url::parse(url).ok().and_then(|url| url.host_str().map(str::to_owned)).unwrap_or_else(|| "订阅".into())
 }
 
 /// 添加节点链接或订阅链接
@@ -222,6 +227,7 @@ async fn profile_add(
     if link.is_empty() {
         return Err("链接为空".into());
     }
+    if link.len() > proxy::MAX_URI_BYTES { return Err("链接超过 16 KiB 输入预算".into()); }
     let lower = link.to_ascii_lowercase();
     let (kind, name, url, nodes, otter_links, clash_yaml) =
         if lower.starts_with("http://") || lower.starts_with("https://") {
@@ -230,16 +236,9 @@ async fn profile_add(
             let otter_links = proxy::otter_uris(&body);
             let clash = proxy::clash_proxies(&body);
             if uris.is_empty() && otter_links.is_empty() && clash.is_empty() {
-                let hint = if body.contains("\"outbounds\"") || body.contains("\"type\":\"selector\"") {
-                    "这份是 sing-box 格式,请在订阅链接后加 ?format=clash 再导入"
-                } else if body.trim_start().starts_with('{') {
-                    "返回的是 JSON,不是节点列表;请确认链接是订阅地址(带 token)"
-                } else {
-                    "订阅里没有可识别的节点(tuic/snell/anytls/vless/trojan、otter,或 Clash 配置的 proxies 列表)"
-                };
-                return Err(hint.to_string());
+                return Err(proxy::empty_subscription_hint(&body).into());
             }
-            let host = link.split('/').nth(2).unwrap_or("订阅").to_string();
+            let host = subscription_host(&link);
             let mut name = format!("{} · {} 节点", host, uris.len() + clash.len());
             if !otter_links.is_empty() {
                 name.push_str(&format!(" + {} otter", otter_links.len()));
@@ -268,12 +267,16 @@ async fn profile_add(
             ("local".to_string(), name, None, vec![link.clone()], Vec::new(), None)
         } else {
             return Err(
-                "无法识别:需要 http(s) 订阅链接,或 tuic/snell/anytls/vless/trojan/otter 节点链接".into(),
+                "无法识别：需要 http(s) 订阅链接，或 SS/VMess/Hysteria2(hy2)/TUIC/Snell/AnyTLS/VLESS/Trojan/otter 节点链接".into(),
             );
         };
 
+    let _mutation = state.mutation.lock().unwrap();
+    let mut profiles = state.profiles.lock().unwrap().clone();
+    let id = profiles.iter().map(|profile| profile.id).max().unwrap_or(0)
+        .checked_add(1).ok_or("配置编号已耗尽")?.max(chrono::Utc::now().timestamp_millis());
     let profile = Profile {
-        id: chrono::Utc::now().timestamp_millis(),
+        id,
         name,
         kind,
         url,
@@ -284,20 +287,10 @@ async fn profile_add(
         otter_links,
         clash_yaml,
     };
-    {
-        let mut list = state.profiles.lock().unwrap();
-        list.push(profile.clone());
-    }
-    state.save_profiles();
-    // 新配置自动生效
-    {
-        let mut s = state.settings.lock().unwrap();
-        s.active_profile = profile.id;
-    }
-    state.save_settings();
-    // 订阅里夹带 otter 节点时,先把二级内核拉起来,内核才能把它编进分组
-    apply_otter(&app, &state);
-    reload_core(&app, &state);
+    profiles.push(profile.clone());
+    let mut settings = state.settings();
+    settings.active_profile = profile.id;
+    apply_configuration(&app, &state, settings, profiles, true)?;
     Ok(profile)
 }
 
@@ -319,15 +312,16 @@ async fn profile_refresh(
     let Some(url) = existing.url.clone() else {
         return Err("本地节点无需刷新".into());
     };
+    let expected_revision = state.settings().revision;
     let body = fetch_subscription(&url).await?;
     let uris = proxy::supported_uris(&body);
     let otter_links = proxy::otter_uris(&body);
     let clash = proxy::clash_proxies(&body);
     if uris.is_empty() && otter_links.is_empty() && clash.is_empty() {
-        return Err("订阅里没有可识别的节点".into());
+        return Err(proxy::empty_subscription_hint(&body).into());
     }
     let mut updated = existing.clone();
-    let host = url.split('/').nth(2).unwrap_or("订阅").to_string();
+    let host = subscription_host(&url);
     let mut name = format!("{} · {} 节点", host, uris.len() + clash.len());
     if !otter_links.is_empty() {
         name.push_str(&format!(" + {} otter", otter_links.len()));
@@ -338,94 +332,64 @@ async fn profile_refresh(
     updated.otter_links = otter_links;
     updated.clash_yaml = if clash.is_empty() { None } else { Some(body.clone()) };
     updated.updated_at = chrono::Utc::now().timestamp();
-    {
-        let mut list = state.profiles.lock().unwrap();
-        if let Some(slot) = list.iter_mut().find(|p| p.id == id) {
-            *slot = updated.clone();
-        }
-    }
-    state.save_profiles();
-    if state.settings().active_profile == id {
-        apply_otter(&app, &state);
-    }
-    reload_core(&app, &state);
+    let _mutation = state.mutation.lock().unwrap();
+    let settings = state.settings();
+    if settings.revision != expected_revision { return Err("下载期间配置已变更，请重新刷新".into()); }
+    let mut profiles = state.profiles.lock().unwrap().clone();
+    let slot = profiles.iter_mut().find(|profile| profile.id == id).ok_or("配置已被删除")?;
+    *slot = updated.clone();
+    let active = settings.active_profile == id;
+    apply_configuration(&app, &state, settings, profiles, active)?;
     Ok(updated)
 }
 
 #[tauri::command]
 fn profile_activate(app: AppHandle, state: State<AppState>, id: i64) -> Result<(), String> {
-    {
-        let list = state.profiles.lock().unwrap();
-        if !list.iter().any(|p| p.id == id) {
-            return Err("配置不存在".into());
-        }
-    }
-    state.settings.lock().unwrap().active_profile = id;
-    state.save_settings();
+    let _mutation = state.mutation.lock().unwrap();
+    let profiles = state.profiles.lock().unwrap().clone();
+    if !profiles.iter().any(|profile| profile.id == id) { return Err("配置不存在".into()); }
+    let mut settings = state.settings(); settings.active_profile = id;
+    apply_configuration(&app, &state, settings, profiles, true)?;
     state.push_log("info", format!("已切换配置 #{id}"));
-    apply_otter(&app, &state);
-    reload_core(&app, &state);
     Ok(())
 }
 
 #[tauri::command]
 fn profile_delete(app: AppHandle, state: State<AppState>, id: i64) -> Result<(), String> {
-    {
-        let mut list = state.profiles.lock().unwrap();
-        list.retain(|p| p.id != id);
+    let _mutation = state.mutation.lock().unwrap();
+    let mut profiles = state.profiles.lock().unwrap().clone();
+    if !profiles.iter().any(|profile| profile.id == id) { return Err("配置不存在".into()); }
+    let mut settings = state.settings();
+    if settings.active_profile == id {
+        if core::status_of(&state).running { return Err("请先停止内核，再删除当前生效配置".into()); }
+        settings.active_profile = 0;
     }
-    state.save_profiles();
-    let mut clear = false;
-    {
-        let mut s = state.settings.lock().unwrap();
-        if s.active_profile == id {
-            s.active_profile = 0;
-            clear = true;
-        }
-    }
-    if clear {
-        state.save_settings();
-        apply_otter(&app, &state);
-        reload_core(&app, &state);
-    }
+    profiles.retain(|profile| profile.id != id);
+    apply_configuration(&app, &state, settings, profiles, false)?;
     Ok(())
 }
 
 /// 当前配置解析出的节点(内核未运行时也能展示)
 #[tauri::command]
-fn nodes_list(state: State<AppState>) -> Vec<ProxyNode> {
-    let mut out: Vec<ProxyNode> = state
-        .active_nodes()
-        .iter()
-        .map(|n| ProxyNode {
-            name: n.name.clone(),
-            kind: proxy::node_kind(n),
-            group: "节点选择".to_string(),
-            delay: None,
-            selected: false,
-        })
-        .collect();
-    // otter 走二级内核桥接,mihomo 没起来时也要能在节点页看到
-    for (name, _port) in otter::socks_list(&state) {
-        out.push(ProxyNode {
-            name,
-            kind: "Socks5".to_string(),
-            group: "节点选择".to_string(),
-            delay: None,
-            selected: false,
-        });
+fn nodes_list(state: State<AppState>) -> Result<Vec<ProxyNode>, String> {
+    let _mutation = state.mutation.lock().unwrap();
+    let settings = state.settings();
+    let profiles = state.profiles.lock().unwrap();
+    match profiles.iter().find(|profile| profile.id == settings.active_profile) {
+        Some(profile) => proxy::preview_nodes(&settings, profile),
+        None if settings.active_profile == 0 => Ok(Vec::new()),
+        None => Err("启用的配置不存在，请到订阅页重新启用".into()),
     }
-    out
 }
 
 #[tauri::command]
 async fn connections_list(state: State<'_, AppState>) -> Result<Vec<Connection>, String> {
-    Ok(core::connections(&state).await.unwrap_or_default())
+    core::connections(&state).await
 }
 
 #[tauri::command]
 async fn rules_list(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    Ok(core::rules(&state).await.unwrap_or_default())
+    core::rules(&state).await
 }
 
 #[tauri::command]
@@ -436,16 +400,21 @@ fn logs_tail(state: State<AppState>, limit: usize) -> Vec<LogLine> {
 }
 
 #[tauri::command]
-fn sysproxy_set(state: State<AppState>, on: bool) -> Result<(), String> {
-    let mixed = {
-        let eff = state.runtime.lock().unwrap().mixed_port;
-        if eff != 0 { eff } else { state.settings().mixed_port }
-    };
-    if on {
-        sysproxy::enable(mixed)
-    } else {
-        sysproxy::disable()
+fn sysproxy_set(app: AppHandle, state: State<AppState>, on: bool) -> Result<(), String> {
+    let intent = state.generation.load(std::sync::atomic::Ordering::SeqCst);
+    let _mutation = state.mutation.lock().unwrap();
+    if state.generation.load(std::sync::atomic::Ordering::SeqCst) != intent {
+        return Err(format!("{} 系统代理操作已被后续启停请求取消", core::OPERATION_CANCELLED_PREFIX));
     }
+    if on && !core::status_of(&state).running { return Err("请先启动内核再接管系统代理".into()); }
+    let settings = state.settings();
+    if settings.sys_proxy == on {
+        return core::set_system_proxy(&state, on, Some(intent));
+    }
+    let mut wanted = settings; wanted.sys_proxy = on;
+    let profiles = state.profiles.lock().unwrap().clone();
+    apply_configuration(&app, &state, wanted, profiles, false)?;
+    Ok(())
 }
 
 /// 本机局域网地址:优先物理网卡,虚拟网卡(172.16/12 的 TUN/WSL/docker)降权
@@ -557,13 +526,16 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             match event.id.as_ref() {
                 "show" => show_window(app),
                 "start" => {
-                    if let Err(e) = core::start(app, &st) {
+                    let intent = core::begin_start_intent(&st);
+                    let _mutation = st.mutation.lock().unwrap();
+                    if let Err(e) = core::start_with_intent(app, &st, intent) {
                         st.push_log("error", format!("托盘启动内核失败: {e}"));
                     }
                 }
                 "stop" => {
                     core::stop(&st);
                     let _ = app.emit("core://status", core::status_of(&st));
+                    let _ = app.emit("otter://status", otter::status_of(&st));
                 }
                 "quit" => {
                     core::stop(&st);
@@ -611,7 +583,8 @@ pub fn run() {
                 let d = app.path().app_data_dir().unwrap_or_else(|_| crate::state::app_dir());
                 crate::state::set_app_dir(d);
             }
-            app.manage(AppState::new());
+            let state = AppState::new().map_err(std::io::Error::other)?;
+            app.manage(state);
 
             let st = app.state::<AppState>();
             let _ = std::fs::create_dir_all(&st.work);
@@ -626,25 +599,7 @@ pub fn run() {
             // 看门狗:内核退出自动重启
             core::spawn_watchdog(app.handle().clone());
 
-            // 手填链接或当前配置里夹带 otter 节点:开机后自动把二级内核拉起来
-            let otter_links = app.state::<AppState>().active_otter_links();
-            if !otter_links.is_empty() {
-                let h = app.handle().clone();
-                std::thread::spawn(move || {
-                    let st = h.state::<AppState>();
-                    if otter::exe_path(&st).is_some() {
-                        match otter::start_all(&h, &st, &otter_links) {
-                            Ok(s) => st.push_log(
-                                "info",
-                                format!("Otter 已自动启动:{} 个节点(本地 SOCKS {})", s.count, s.socks_port),
-                            ),
-                            Err(e) => st.push_log("warning", format!("Otter 自动启动失败: {e}")),
-                        }
-                    } else {
-                        st.push_log("warning", "未找到 otter-client.exe,otter 节点不可用");
-                    }
-                });
-            }
+            // Otter starts only with an explicit core lifecycle intent; imports never spawn a tunnel.
 
             // 开机自启:路径可能已变(移动/版本升级),每次启动重写一次
             if app.state::<AppState>().settings().autostart {

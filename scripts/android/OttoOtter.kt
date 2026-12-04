@@ -3,21 +3,16 @@ package com.famintt.otto
 import io.otterproxy.android.OtterProxy
 import org.json.JSONObject
 
-/**
- * otter:// 节点在 Android 上的落地方式:官方 JNI 库(otter_android)在同一进程里起本地 SOCKS。
- *
- * - 不用子进程:Android 10+ 不能执行应用私有目录里的可执行文件,而且 JNI 形态更方便
- *   用 VpnService.protect() 打洞,避免 otter 自己的出站流量被 VPN 再次捕获。
- * - 返回值是本地 SOCKS 端口,Rust 侧拿它注入 mihomo 配置的 socks5 出站。
- */
+/** Android JNI 的多句柄能力尚未完成双出口验收，因此明确限制为一个 Otter 节点。 */
 object OttoOtter {
-    @Volatile
     private var handle: Long = 0L
 
-    /** 启动一个 otter 节点;成功返回本地 SOCKS 端口,失败抛异常(Rust 侧转成可读错误)。 */
+    /** 保留 Rust JNI 签名 (Ljava/lang/String;I)I；第二次启动不能偷偷停止前一个。 */
     @JvmStatic
+    @Synchronized
     fun start(link: String, socksPort: Int): Int {
-        stop()
+        check(handle == 0L) { "Android 当前仅支持一个 Otter 节点，请先停止现有节点" }
+        require(socksPort in 1..65535) { "Otter SOCKS 端口无效" }
         val cfg = JSONObject().apply {
             put("link", link)
             put("socks_listen", "127.0.0.1:" + socksPort)
@@ -28,22 +23,43 @@ object OttoOtter {
         } else {
             OtterProxy.start(cfg, null)
         }
-        if (h < 1L) throw IllegalStateException("OtterProxy.start 返回无效句柄 " + h)
+        check(h > 0L) { "OtterProxy.start 返回无效句柄 " + h }
+        // native 已分配句柄就先登记，回滚 stop 失败时仍保留所有权并阻止下一次覆盖。
         handle = h
-        val port = OtterProxy.getPort(h)
-        return if (port > 0) port else socksPort
-    }
-
-    @JvmStatic
-    fun stop() {
-        val h = handle
-        handle = 0L
-        if (h != 0L) {
-            runCatching { OtterProxy.stop(h) }
+        try {
+            val port = OtterProxy.getPort(h)
+            check(port == socksPort) { "Otter 未绑定请求的 SOCKS 端口：" + port }
+            return port
+        } catch (t: Throwable) {
+            try {
+                OtterProxy.stop(h)
+                handle = 0L
+            } catch (stopFailure: Throwable) {
+                t.addSuppressed(stopFailure)
+            }
+            throw t
         }
     }
 
     @JvmStatic
+    @Synchronized
+    fun stop() {
+        val h = handle
+        if (h != 0L) {
+            // 停止失败时保留所有权，下一次 start 必须明确失败，不能覆盖未知活动句柄。
+            OtterProxy.stop(h)
+            handle = 0L
+        }
+    }
+
+    /** Rust 用所属句柄核对端口，不能把其他进程占用端口当作自己的存活证明。 */
+    @JvmStatic
+    @Synchronized
+    fun isActive(socksPort: Int): Boolean =
+        handle != 0L && runCatching { OtterProxy.getPort(handle) == socksPort }.getOrDefault(false)
+
+    @JvmStatic
+    @Synchronized
     fun status(): String =
         if (handle == 0L) "{}" else runCatching { OtterProxy.statusJson(handle) }.getOrDefault("{}")
 }

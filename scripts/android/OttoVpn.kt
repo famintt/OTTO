@@ -7,78 +7,143 @@ import android.os.ParcelFileDescriptor
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
-/**
- * VPN 的 Kotlin 侧门面。Rust 通过 JNI 调 [requestStart] 拿 tun fd,
- * 再把这个 fd 交给 mihomo 子进程(配置里的 tun.file-descriptor)。
- */
+/** VPN fd 由此处唯一持有；代次使超时/停止后的迟到 establish 不能重新挂起隧道。 */
 object OttoVpn {
-    @Volatile
+    internal const val EXTRA_GENERATION = "com.famintt.otto.VPN_GENERATION"
+    private val stateLock = Any()
+    private val requestLock = Any()
+    private var nextGeneration = 0L
     private var pfd: ParcelFileDescriptor? = null
+    private var request: Request? = null
 
-    @Volatile
-    private var fd: Int = -1
-
-    @Volatile
-    private var latch = CountDownLatch(1)
-
-    /** 返回 >0 的 fd 表示成功;-2 表示需要用户在系统弹窗里授权;其它负数为错误码。 */
-    @JvmStatic
-    fun requestStart(ctx: Context): Int {
-        if (fd > 0) return fd
-
-        val prepare = VpnService.prepare(ctx)
-        if (prepare != null) {
-            // 还没授权:拉起系统授权页,让用户点「确定」后由界面重试
-            try {
-                ctx.startActivity(prepare.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            } catch (t: Throwable) {
-                return -4
-            }
-            return -2
-        }
-
-        latch = CountDownLatch(1)
-        try {
-            ctx.startService(Intent(ctx, OttoVpnService::class.java))
-        } catch (t: Throwable) {
-            return -4
-        }
-        if (!latch.await(12, TimeUnit.SECONDS)) return -1
-        return if (fd > 0) fd else -5
+    private class Request(val generation: Long) {
+        val ready = CountDownLatch(1)
+        var result = -5
     }
 
-    /** 运行中的 VpnService 实例(没有开 VPN 时为 null),otter JNI 用它 protect(fd) */
+    private fun activeFdLocked(): Int =
+        pfd?.takeIf { it.fileDescriptor.valid() }?.fd ?: -1
+
+    /** 返回 >=0 的 fd；-2 授权、-1 超时、-4 服务失败、-5 establish 失败、-6 已撤销。 */
     @JvmStatic
-    fun service(): VpnService? = OttoVpnService.current
+    fun requestStart(ctx: Context): Int = synchronized(requestLock) {
+        val active = synchronized(stateLock) { activeFdLocked() }
+        if (active >= 0) return@synchronized active
+
+        val prepare = try {
+            VpnService.prepare(ctx)
+        } catch (_: Throwable) {
+            return@synchronized -4
+        }
+        if (prepare != null) {
+            try {
+                ctx.startActivity(prepare.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (_: Throwable) {
+                return@synchronized -4
+            }
+            return@synchronized -2
+        }
+
+        val pending = synchronized(stateLock) {
+            clearLocked(-6)
+            val created = Request(++nextGeneration)
+            request = created
+            try {
+                val started = ctx.startForegroundService(
+                    Intent(ctx, OttoVpnService::class.java).putExtra(EXTRA_GENERATION, created.generation)
+                )
+                if (started == null) {
+                    clearLocked(-4)
+                    ctx.stopService(Intent(ctx, OttoVpnService::class.java))
+                }
+            } catch (_: Throwable) {
+                clearLocked(-4)
+                runCatching { ctx.stopService(Intent(ctx, OttoVpnService::class.java)) }
+            }
+            created
+        }
+        val ready = try {
+            pending.ready.await(12, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            cancel(ctx, pending, -4)
+            return@synchronized -4
+        }
+        if (!ready) {
+            cancel(ctx, pending, -1)
+            return@synchronized -1
+        }
+        synchronized(stateLock) {
+            if (request === pending && activeFdLocked() >= 0) activeFdLocked() else pending.result
+        }
+    }
+
+    /** JNI ()Z：系统撤销和服务销毁后立即为 false，由 Rust 状态/看门狗查询。 */
+    @JvmStatic
+    fun isActive(): Boolean = synchronized(stateLock) { activeFdLocked() >= 0 }
+
+    @JvmStatic
+    fun service(): VpnService? = if (isActive()) OttoVpnService.current else null
 
     @JvmStatic
     fun stop(ctx: Context) {
-        try {
-            ctx.stopService(Intent(ctx, OttoVpnService::class.java))
-        } catch (_: Throwable) {
+        synchronized(stateLock) {
+            clearLocked(-6)
+            runCatching { ctx.stopService(Intent(ctx, OttoVpnService::class.java)) }
         }
-        pfd?.let { runCatching { it.close() } }
+    }
+
+    private fun cancel(ctx: Context, pending: Request, code: Int) {
+        synchronized(stateLock) {
+            if (request !== pending) return
+            clearLocked(code)
+            runCatching { ctx.stopService(Intent(ctx, OttoVpnService::class.java)) }
+        }
+    }
+
+    /** 必须持 stateLock；先清状态、唤醒等待者，再关闭唯一的 fd 所有者。 */
+    private fun clearLocked(code: Int) {
+        val previous = request
+        val previousFd = pfd
+        request = null
         pfd = null
-        fd = -1
+        previous?.result = code
+        previous?.ready?.countDown()
+        previousFd?.let { runCatching { it.close() } }
     }
 
-    internal fun onEstablished(p: ParcelFileDescriptor) {
-        // 注意:这里**不能** detachFd()。detach 之后 fd 的所有权脱离 ParcelFileDescriptor,
-        // 进程里再没人负责关闭它,tun0 会一直挂在系统里(切配置/停内核都不消失,
-        // 后续 otter 建连就会被这条残留隧道吞掉)。
-        // 保留 pfd 当"所有者",只把裸 fd 号交给 mihomo 子进程(继承),关闭时由 pfd 负责。
-        pfd = p
-        fd = p.fd
-        latch.countDown()
+    internal fun isRequested(generation: Long): Boolean = synchronized(stateLock) {
+        generation > 0L && request?.generation == generation
     }
 
-    /** establish() 失败时唤醒等待者,避免死等 12 秒 */
-    internal fun onFailed() {
-        latch.countDown()
+    internal fun owns(generation: Long): Boolean = synchronized(stateLock) {
+        request?.generation == generation && activeFdLocked() >= 0
     }
 
-    internal fun onRevoked() {
-        pfd = null
-        fd = -1
+    internal fun onEstablished(generation: Long, p: ParcelFileDescriptor): Boolean {
+        synchronized(stateLock) {
+            val pending = request
+            if (pending != null && pending.generation == generation && pfd == null && p.fd >= 0) {
+                pfd = p
+                pending.result = p.fd
+                pending.ready.countDown()
+                return true
+            }
+        }
+        // 已超时或已停止的请求：这个新 fd 从未交给 Rust，必须在这里回收。
+        runCatching { p.close() }
+        return false
+    }
+
+    internal fun onFailed(generation: Long) {
+        synchronized(stateLock) {
+            if (request?.generation == generation) clearLocked(-5)
+        }
+    }
+
+    internal fun onRevoked(generation: Long) {
+        synchronized(stateLock) {
+            if (request?.generation == generation) clearLocked(-6)
+        }
     }
 }

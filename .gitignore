@@ -13,3 +13,8 @@ release-body.md
 env.txt
 *.log
 .DS_Store
+/release-candidate/
+/core-tests/target/
+__pycache__/
+*.py[cod]
+.dsh-ops/

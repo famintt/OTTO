@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{atomic::AtomicU64, Mutex};
 use std::time::Instant;
 
 use crate::model::{LogLine, Profile, Settings};
@@ -13,6 +13,10 @@ pub struct Runtime {
     pub restarts: u32,
     /// 实际生效的控制端口(被占用时会顺延)
     pub ctl_port: u16,
+    /// Immutable controller token for the active process, independent of settings edits.
+    pub ctl_secret: String,
+    pub generation: u64,
+    pub vpn_active: bool,
     /// 实际生效的混合端口
     pub mixed_port: u16,
     pub pid: Option<u32>,
@@ -34,6 +38,9 @@ impl Default for Runtime {
             stop_requested: false,
             restarts: 0,
             ctl_port: 0,
+            ctl_secret: String::new(),
+            generation: 0,
+            vpn_active: false,
             mixed_port: 0,
             pid: None,
             version: None,
@@ -79,6 +86,10 @@ impl Default for OtterRuntime {
 pub struct AppState {
     pub dir: PathBuf,
     pub work: PathBuf,
+    /// Lock order: mutation -> lifecycle -> individual data mutexes. Never across await.
+    pub mutation: Mutex<()>,
+    pub lifecycle: Mutex<()>,
+    pub generation: AtomicU64,
     pub settings: Mutex<Settings>,
     pub logs: Mutex<VecDeque<LogLine>>,
     pub runtime: Mutex<Runtime>,
@@ -93,10 +104,26 @@ pub fn set_app_dir(p: PathBuf) {
     let _ = DIR_OVERRIDE.set(p);
 }
 
-/// 各平台的默认数据目录(桌面端保持历史位置 %APPDATA%\OTTO,老用户数据不丢)
+// A portable marker is resolved beside the executable, never against the
+// current working directory (which may be changed by a shortcut or launcher).
+fn portable_app_dir(executable: &std::path::Path) -> Option<PathBuf> {
+    let directory = executable.parent()?;
+    directory
+        .join("portable.flag")
+        .is_file()
+        .then(|| directory.join("data"))
+}
+
+/// Portable 使用程序旁的 data，其余桌面端保留历史数据位置。
 fn default_app_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("OTTO_DATA_DIR") {
+    if let Some(p) = std::env::var_os("OTTO_DATA_DIR").filter(|p| !p.is_empty()) {
         return PathBuf::from(p);
+    }
+    if let Some(directory) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| portable_app_dir(&exe))
+    {
+        return directory;
     }
     #[cfg(windows)]
     {
@@ -129,54 +156,64 @@ pub fn app_dir() -> PathBuf {
     default_app_dir()
 }
 
+#[cfg(test)]
+mod portable_tests {
+    use super::portable_app_dir;
+
+    #[test]
+    fn marker_keeps_portable_data_beside_the_executable() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("otto-portable-{}-{unique}", std::process::id()));
+        let directory = root.join("Program Files").join("OTTO");
+        std::fs::create_dir_all(&directory).unwrap();
+        let executable = directory.join("OTTO.exe");
+        let marker = directory.join("portable.flag");
+        assert_eq!(portable_app_dir(&executable), None);
+        std::fs::write(&marker, b"").unwrap();
+        assert_eq!(portable_app_dir(&executable), Some(directory.join("data")));
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        assert_eq!(portable_app_dir(&executable), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 impl AppState {
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self, String> {
         let dir = app_dir();
         let work = dir.join("work");
-        let _ = std::fs::create_dir_all(&work);
-        let settings: Settings = std::fs::read_to_string(dir.join("settings.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        let profiles: Vec<Profile> = std::fs::read_to_string(dir.join("profiles.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        let state = Self {
-            dir,
-            work,
-            settings: Mutex::new(settings),
+        std::fs::create_dir_all(&work).map_err(|e| format!("创建工作目录失败: {e}"))?;
+        let mut document = crate::storage::load(&dir)?;
+        if document.settings.ctl_secret.is_empty() {
+            let alphabet = b"abcdefghijkmnpqrstuvwxyz23456789";
+            document.settings.ctl_secret = (0..32).map(|_| {
+                alphabet[(rand::random::<u8>() as usize) % alphabet.len()] as char
+            }).collect();
+        }
+        crate::storage::validate_settings(&document.settings)?;
+        // Migration commits one bundle; neither legacy source file is removed or overwritten.
+        crate::storage::atomic_write_json(&dir.join(crate::storage::DOCUMENT_NAME), &document)?;
+        Ok(Self {
+            dir, work, mutation: Mutex::new(()), lifecycle: Mutex::new(()),
+            generation: AtomicU64::new(0),
+            settings: Mutex::new(document.settings),
             logs: Mutex::new(VecDeque::with_capacity(2048)),
             runtime: Mutex::new(Runtime::default()),
-            profiles: Mutex::new(profiles),
+            profiles: Mutex::new(document.profiles),
             otter: Mutex::new(OtterRuntime::default()),
+        })
+    }
+
+    /// Caller holds mutation. Persist both collections before publishing either in memory.
+    pub fn persist_document(&self, settings: &Settings, profiles: &[Profile]) -> Result<(), String> {
+        let document = crate::storage::Document {
+            schema_version: crate::storage::SCHEMA_VERSION,
+            settings: settings.clone(), profiles: profiles.to_vec(),
         };
-        if state.settings.lock().unwrap().ctl_secret.is_empty() {
-            let secret: String = (0..16)
-                .map(|_| {
-                    let alphabet = b"abcdefghijkmnpqrstuvwxyz23456789";
-                    let i = (rand::random::<u8>() as usize) % alphabet.len();
-                    alphabet[i] as char
-                })
-                .collect();
-            state.settings.lock().unwrap().ctl_secret = secret;
-            state.save_settings();
-        }
-        state
-    }
-
-    pub fn save_settings(&self) {
-        let s = self.settings.lock().unwrap().clone();
-        if let Ok(txt) = serde_json::to_string_pretty(&s) {
-            let _ = std::fs::write(self.dir.join("settings.json"), txt);
-        }
-    }
-
-    pub fn save_profiles(&self) {
-        let p = self.profiles.lock().unwrap().clone();
-        if let Ok(txt) = serde_json::to_string_pretty(&p) {
-            let _ = std::fs::write(self.dir.join("profiles.json"), txt);
-        }
+        crate::storage::atomic_write_json(&self.dir.join(crate::storage::DOCUMENT_NAME), &document)
     }
 
     pub fn settings(&self) -> Settings {

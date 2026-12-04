@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
+    /// 乐观并发版本；客户端原样回传，服务端提交时递增。
+    pub revision: u64,
     pub mixed_port: u16,
     pub ctl_port: u16,
     pub mode: String,
@@ -16,11 +19,14 @@ pub struct Settings {
     /// 当前生效的订阅/节点集 id(0 = 无)
     #[serde(default)]
     pub active_profile: i64,
+    /// 每份订阅的手动选择；旧版本设置缺省为空，不依赖 mihomo 缓存。
+    pub proxy_selections: std::collections::BTreeMap<i64, String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            revision: 0,
             mixed_port: 7890,
             ctl_port: 9090,
             mode: "rule".into(),
@@ -33,6 +39,7 @@ impl Default for Settings {
             test_url: "https://www.gstatic.com/generate_204".into(),
             ctl_secret: String::new(),
             active_profile: 0,
+            proxy_selections: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -79,6 +86,9 @@ pub struct OtterNodeStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreStatus {
     pub running: bool,
+    /// Android 仅在 VPN 服务仍持有有效 tun fd 时为 true。
+    #[serde(default)]
+    pub vpn_active: bool,
     pub pid: Option<u32>,
     pub version: Option<String>,
     pub uptime_secs: u64,
@@ -88,7 +98,7 @@ pub struct CoreStatus {
 
 impl CoreStatus {
     pub fn stopped(ctl_port: u16) -> Self {
-        Self { running: false, pid: None, version: None, uptime_secs: 0, ctl_port, error: None }
+        Self { running: false, vpn_active: false, pid: None, version: None, uptime_secs: 0, ctl_port, error: None }
     }
 }
 
@@ -110,6 +120,9 @@ pub struct ProxyNode {
     pub group: String,
     pub delay: Option<u32>,
     pub selected: bool,
+    /// 自动测速/回退组仅展示当前成员，不能接受手动切换。
+    #[serde(default)]
+    pub selectable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

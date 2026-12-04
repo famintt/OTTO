@@ -4,6 +4,12 @@
     "resources": {
       "../core/mihomo.exe": "mihomo.exe",
       "../core/otter-client.exe": "otter-client.exe"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "windows/installer-hooks.nsh"
+      }
     }
   }
 }

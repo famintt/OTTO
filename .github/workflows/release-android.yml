@@ -1,184 +1,80 @@
-name: Release (Android APK)
+name: Android candidate build (stable identity, manual)
 
 on:
   workflow_dispatch:
-  push:
-    tags: ["OTTO_v*", "v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  quality:
+    uses: ./.github/workflows/quality.yml
   apk:
-    runs-on: ubuntu-latest
+    needs: quality
+    # JDK17, Go1.27, Rust, cargo-ndk and Android tools are reviewed runner prerequisites.
+    runs-on: [self-hosted, Linux, X64, otto-release]
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
+      - name: Require git transport
+        run: >-
+          python3 -c "import re, subprocess, sys; v = subprocess.check_output(['git', '--version'], text=True); m = re.search(r'(\d+)\.(\d+)', v); print(v.strip()); sys.exit(0 if m and tuple(map(int, m.groups())) >= (2, 18) else 'git >= 2.18 required; REST fallback forbidden')"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          version: 9
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: pnpm
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,x86_64-linux-android
-
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: "src-tauri -> target"
-          key: android-aarch64
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.27"
-          cache: false
-
-      # ubuntu-latest 自带 Android SDK,不再用 android-actions/setup-android(实测该 action 直接失败)
-      - name: 安装 Android SDK 组件
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Signing identity and reviewed sources preflight
+        env:
+          OTTO_ANDROID_KEYSTORE_BASE64: ${{ secrets.OTTO_ANDROID_KEYSTORE_BASE64 }}
+          OTTO_ANDROID_STORE_PASSWORD: ${{ secrets.OTTO_ANDROID_STORE_PASSWORD }}
+          OTTO_ANDROID_KEY_PASSWORD: ${{ secrets.OTTO_ANDROID_KEY_PASSWORD }}
+          OTTO_ANDROID_KEY_ALIAS: ${{ secrets.OTTO_ANDROID_KEY_ALIAS }}
+          OTTO_ANDROID_CERT_SHA256: ${{ vars.OTTO_ANDROID_CERT_SHA256 }}
         run: |
-          set -euo pipefail
-          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          echo "SDK dir: $SDK"
-          ls "$SDK" || true
-          SM="$SDK/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SM" ]; then
-            echo "::error::找不到 sdkmanager:$SM"
-            ls "$SDK/cmdline-tools" || true
-            exit 1
-          fi
-          yes | "$SM" --licenses > /dev/null 2>&1 || true
-          if ! "$SM" "platforms;android-37.0" "build-tools;37.0.0" "ndk;29.0.14206865" > sdk.log 2>&1; then
-            tail -30 sdk.log
-            tail -10 sdk.log | sed 's/%/%25/g' | sed 's/^/::error::/'
-            exit 1
-          fi
-          {
-            echo "ANDROID_HOME=$SDK"
-            echo "ANDROID_SDK_ROOT=$SDK"
-            echo "NDK_HOME=$SDK/ndk/29.0.14206865"
-          } >> "$GITHUB_ENV"
-
-      # 内核(mihomo)与 otter JNI 库都从源码交叉编译到 core/android/
-      - name: 安装 cargo-ndk
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-ndk
-
-      - name: 缓存 Go 模块
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: go-mihomo-${{ hashFiles('scripts/build_android_cores.sh') }}
-
-      - name: 构建 Android 原生件
+          : "${OTTO_ANDROID_KEYSTORE_BASE64:?Stable keystore secret is required}"
+          : "${OTTO_ANDROID_STORE_PASSWORD:?Store password secret is required}"
+          : "${OTTO_ANDROID_KEY_PASSWORD:?Key password secret is required}"
+          : "${OTTO_ANDROID_KEY_ALIAS:?Stable key alias is required}"
+          : "${OTTO_ANDROID_CERT_SHA256:?Approved upgrade certificate SHA256 is required}"
+          python3 scripts/release_tools.py config
+          python3 scripts/release_tools.py materials android --candidate
+          python3 scripts/release_tools.py sources
+      - name: Require pinned Android SDK and matching NDK environment
         run: |
-          set -o pipefail
-          export GOPROXY="https://proxy.golang.org,direct"
-          export GOFLAGS="-mod=mod"
-          # 先试一次,失败重试一次(网络抖动/模块下载偶发 502 很常见)
-          if ! bash scripts/build_android_cores.sh > cores.log 2>&1; then
-            echo "第一次失败,重试…"
-            tail -30 cores.log
-            if ! bash scripts/build_android_cores.sh >> cores.log 2>&1; then
-              tail -60 cores.log
-              tail -15 cores.log | sed 's/%/%25/g' | sed 's/^/::error::/'
-              exit 1
-            fi
-          fi
-          tail -12 cores.log
-
-      # 境外 runner 走不了 rsproxy 镜像
-      - name: 去掉国内 cargo 镜像
+          : "${ANDROID_HOME:?Reviewed Android SDK is required on runner}"
+          NDK="$ANDROID_HOME/ndk/29.0.14206865"
+          test -d "$NDK"
+          test -x "$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          test -x "$ANDROID_HOME/build-tools/37.0.0/zipalign"
+          test -d "$ANDROID_HOME/platforms/android-37.0"
+          { echo "ANDROID_NDK_HOME=$NDK"; echo "NDK_HOME=$NDK"; } >> "$GITHUB_ENV"
+          go version
+          java -version
+          cargo ndk --version
+      - name: Build immutable-source Android cores without executing them
+        run: bash scripts/build_android_cores.sh
+      - name: Build ARM64 candidate from locked dependencies
         run: |
-          rm -f src-tauri/.cargo/config.toml
-          echo "CARGO_NET_RETRY=5" >> "$GITHUB_ENV"
-
-      - name: 安装前端依赖
-        run: pnpm install --frozen-lockfile
-
-      - name: 生成 Android 工程并打补丁
-        run: |
-          npx tauri android init
+          npx --yes pnpm@9.15.9 install --frozen-lockfile
+          npx --yes pnpm@9.15.9 tauri android init
           python3 scripts/patch_android.py
-
-      - name: 构建 APK(release, arm64)
+          npx --yes pnpm@9.15.9 tauri android build --apk --target aarch64 -- --locked
+      - name: Sign and verify the approved upgrade identity
+        env:
+          OTTO_ANDROID_KEYSTORE_BASE64: ${{ secrets.OTTO_ANDROID_KEYSTORE_BASE64 }}
+          OTTO_ANDROID_STORE_PASSWORD: ${{ secrets.OTTO_ANDROID_STORE_PASSWORD }}
+          OTTO_ANDROID_KEY_PASSWORD: ${{ secrets.OTTO_ANDROID_KEY_PASSWORD }}
+          OTTO_ANDROID_KEY_ALIAS: ${{ secrets.OTTO_ANDROID_KEY_ALIAS }}
+          OTTO_ANDROID_CERT_SHA256: ${{ vars.OTTO_ANDROID_CERT_SHA256 }}
         run: |
-          set -o pipefail
-          if ! npx tauri android build --apk --target aarch64 > apk.log 2>&1; then
-            echo "第一次失败,重试…"
-            tail -30 apk.log
-            if ! npx tauri android build --apk --target aarch64 >> apk.log 2>&1; then
-              tail -60 apk.log
-              tail -15 apk.log | sed 's/%/%25/g' | sed 's/^/::error::/'
-              exit 1
-            fi
-          fi
-          tail -12 apk.log
-
-      - name: 签名并改名
-        id: art
+          mapfile -t apks < <(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' -path '*/release/*')
+          [[ ${#apks[@]} == 1 ]] || { echo 'Expected exactly one release APK.' >&2; exit 1; }
+          bash scripts/sign_android.sh "${apks[0]}" OTTO_arm64.apk
+      - name: Assemble local candidate materials
+        run: python3 scripts/release_tools.py assemble android
+      - name: Report required final verification
         run: |
-          set -euo pipefail
-          RAW=$(ls src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk | head -1)
-          echo "raw: $RAW"
-          TAG="${GITHUB_REF_NAME#OTTO_}"
-          OUT="OTTO_${TAG}_arm64.apk"
-          keytool -genkeypair -v -keystore otto.jks -alias otto -keyalg RSA -keysize 2048 \
-            -validity 10000 -storepass ottopass -keypass ottopass \
-            -dname "CN=OTTO, OU=famintt, O=OTTO, C=CN" > /dev/null
-          APKSIGNER="$ANDROID_HOME/build-tools/37.0.0/apksigner"
-          "$APKSIGNER" sign --ks otto.jks --ks-pass pass:ottopass --key-pass pass:ottopass \
-            --out "$OUT" "$RAW"
-          "$APKSIGNER" verify --print-certs "$OUT" | head -3
-          echo "apk=$OUT" >> "$GITHUB_OUTPUT"
-          echo "name=$OUT" >> "$GITHUB_OUTPUT"
-          echo "sha=$(sha256sum "$OUT" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-          echo "size=$(( $(stat -c%s "$OUT") / 1048576 ))" >> "$GITHUB_OUTPUT"
-
-      # 失败时把构建日志推到 ci-logs 分支:工作流日志要登录才能看,推到分支就能直接 git 拉下来读
-      - name: 失败时把日志推到 ci-logs 分支
-        if: failure()
-        run: |
-          set -e
-          git config user.name "otto-ci"
-          git config user.email "otto-ci@users.noreply.github.com"
-          git checkout -B ci-logs
-          mkdir -p ci-logs
-          for f in cores.log apk.log sdk.log; do
-            [ -f "$f" ] && cp "$f" "ci-logs/$f" || true
-          done
-          git add -f ci-logs || true
-          git commit -m "ci log ${{ github.run_id }}" || true
-          git push -f origin ci-logs
-
-      - uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/')
-        with:
-          name: ${{ github.ref_name }}
-          tag_name: ${{ github.ref_name }}
-          make_latest: false
-          append_body: true
-          fail_on_unmatched_files: true
-          files: ${{ steps.art.outputs.apk }}
-          body: |
-            ### Android(arm64,未上架应用商店)
-
-            `${{ steps.art.outputs.name }}`(${{ steps.art.outputs.size }} MiB,SHA256 `${{ steps.art.outputs.sha }}`)
-
-            1. 手机上允许「安装未知来源应用」,装完打开;
-            2. 「订阅」页粘贴订阅链接导入(夹带的 `otter://` 会被自动识别);
-            3. 回首页点「启动内核」→ 首次会弹系统「VPN 连接请求」,允许后全部流量走隧道;
-            4. 不想全局接管时,把「虚拟网卡」关掉即可只用本地端口(高手手动指定代理)。
-
-            要求 Android 8.0(minSdk 26)以上、arm64 设备。
+          echo 'Candidate stays on this self-hosted runner. No Release/API upload is performed.'
+          echo 'Install an old production APK then upgrade with this same certificate; verify permission denial, revocation, toggle, disconnect and resources on a real ARM64 device.'
+          echo 'Record device/package evidence and pass materials android before manual browser publication.'

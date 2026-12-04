@@ -6,6 +6,7 @@ export const inTauri = typeof (window as any).__TAURI_INTERNALS__ !== "undefined
 export type Mode = "rule" | "global" | "direct";
 
 export interface Settings {
+  revision: number;
   mixed_port: number;
   ctl_port: number;
   mode: Mode;
@@ -17,7 +18,8 @@ export interface Settings {
   log_level: string;
   test_url: string;
   active_profile: number;
-
+  proxy_selections: Record<string, string>;
+  ctl_secret: string;
 }
 
 export interface OtterNodeStatus { name: string; port: number; uptime_secs: number; }
@@ -35,6 +37,7 @@ export interface OtterStatus {
 
 export interface CoreStatus {
   running: boolean;
+  vpn_active: boolean;
   pid: number | null;
   version: string | null;
   uptime_secs: number;
@@ -58,6 +61,7 @@ export interface ProxyNode {
   group: string;
   delay: number | null;
   selected: boolean;
+  selectable?: boolean;
 }
 
 export interface Profile {
@@ -79,11 +83,11 @@ export interface Connection { id: string; host: string; rule: string; chain: str
 export const defaultSettings: Settings = {
   mixed_port: 7890, ctl_port: 9090, mode: "rule", sys_proxy: false, tun: false,
   allow_lan: false, ipv6: false, autostart: false, log_level: "info", test_url: "https://www.gstatic.com/generate_204",
-  active_profile: 0,
+  active_profile: 0, proxy_selections: {}, revision: 0, ctl_secret: "",
 };
 
 const fallback = {
-  core_status: { running: false, pid: null, version: null, uptime_secs: 0, ctl_port: 9091, error: null } as CoreStatus,
+  core_status: { running: false, vpn_active: false, pid: null, version: null, uptime_secs: 0, ctl_port: 9091, error: null } as CoreStatus,
   snapshot: { up_speed: 0, down_speed: 0, up_total: 0, down_total: 0, conn_count: 0, mem_bytes: 0, started_at: 0 } as Snapshot,
   otter_status: { running: false, count: 0, socks_port: 0, uptime_secs: 0, link: "", exe: null, error: null, nodes: [] } as OtterStatus,
 };
@@ -119,7 +123,7 @@ export const api = {
   sysProxy: (on: boolean) => call<void>("sysproxy_set", { on }),
   lanIp: () => call<string>("lan_ip", undefined, "127.0.0.1"),
   appInfo: () => call<{ version: string; work_dir: string; core: string | null; core_version: string | null }>(
-    "app_info", undefined, { version: "1.5.0", work_dir: "", core: null, core_version: null },
+    "app_info", undefined, { version: "1.6.0", work_dir: "", core: null, core_version: null },
   ),
   corePathInfo: () => call<string | null>("core_path_info", undefined, null),
   otterStatus: () => call<OtterStatus>("otter_status", undefined, fallback.otter_status),

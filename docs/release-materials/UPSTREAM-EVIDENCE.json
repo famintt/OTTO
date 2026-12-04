@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "recorded_on": "2026-12-04",
+  "method": "Normal GitHub release HTML, direct HTTPS release asset downloads and git protocol; no GitHub REST/GraphQL API",
+  "digest_trust": "Publisher-named GitHub release asset SHA-256 metadata, captured independently of downloaded archive bytes; not publisher signatures",
+  "assets": [
+    {
+      "name": "mihomo-windows-amd64-compatible-v1.19.34.zip",
+      "release_html": "https://github.com/MetaCubeX/mihomo/releases/expanded_assets/v1.19.34",
+      "expected_archive_sha256": "cd6738d4648cc1a5f48049a1343b697ab510889d648f045c5c780fc1ab443a79",
+      "archive_verified_before_extraction": true,
+      "output": "core/mihomo.exe",
+      "output_sha256": "5a0231811a80b27477ebdee15684b41946d01afbd2114534e9a4b256125ca147",
+      "output_bytes": 61192704,
+      "goamd64": "v1",
+      "platform_test_status": "not established by provenance verification"
+    },
+    {
+      "name": "otter-proxy-windows-x86_64.zip",
+      "release_html": "https://github.com/virgo699/otter-proxy/releases/expanded_assets/v0.2.6",
+      "expected_archive_sha256": "888d8dd7bd2d36bbdaf3f8f474cc20d6ffeded2f34f3b5d7e4df4e86074dc47c",
+      "archive_verified_before_extraction": true,
+      "output": "core/otter-client.exe",
+      "output_sha256": "fd2a0cc468440f97ee29a81bfaf6688412dae98bf00294a91d870f5074c60f82",
+      "output_bytes": 3998208,
+      "identical_to_previous_local_binary": true,
+      "platform_test_status": "not established by provenance verification"
+    },
+    {
+      "name": "mihomo-darwin-arm64-v1.19.34.gz",
+      "release_html": "https://github.com/MetaCubeX/mihomo/releases/expanded_assets/v1.19.34",
+      "expected_archive_sha256": "1a7a20eca63fbbaec90137717465bfde488d0db2a3a79b8fadebf9b2545b6e4c",
+      "archive_verified_before_extraction": false,
+      "downloaded": false,
+      "platform_test_status": "not tested"
+    },
+    {
+      "name": "mihomo-darwin-amd64-v1.19.34.gz",
+      "release_html": "https://github.com/MetaCubeX/mihomo/releases/expanded_assets/v1.19.34",
+      "expected_archive_sha256": "089b033be801ff365b6558851115238b443b237433aa0841bc3fa41ad75a3927",
+      "archive_verified_before_extraction": false,
+      "downloaded": false,
+      "platform_test_status": "not tested"
+    }
+  ],
+  "sources": [
+    {
+      "name": "mihomo",
+      "repository": "https://github.com/MetaCubeX/mihomo.git",
+      "tag": "v1.19.34",
+      "commit": "0455d0d28c4526937380505153e65a843d8612e8",
+      "archive": "MIHOMO-SOURCE-v1.19.34.zip",
+      "archive_sha256": "61435072ac7b91eb466c37343845ee58a8cab28f245076a750e5f6b12dc8decd",
+      "archive_bytes": 1770592,
+      "archive_scope": "Unmodified tracked tag source; dependency source archives and exact CI CA update not included",
+      "release_binary_vcs_modified": true
+    },
+    {
+      "name": "otter",
+      "release_repository": "https://github.com/virgo699/otter-proxy.git",
+      "approved_build_repository": "https://github.com/famintt/otter-proxy.git",
+      "tag": "v0.2.6",
+      "tag_object": "95ea947deb6fbcb0159507e809bcba02e163dff7",
+      "commit": "5065bf35a2114e56ad6f795901552aad77a40689",
+      "approved_fork_head_matched_release_commit": true,
+      "archive": "OTTER-SOURCE-v0.2.6.zip",
+      "archive_sha256": "1d906ad6c13ba7d4687ccf5a3f0982b98695274bf67dd3fdabc91d3d2639b242",
+      "archive_bytes": 540499,
+      "archive_scope": "Unmodified tracked tag source including vendored Quinn patch; registry dependency source archives not included",
+      "project_license_metadata": "MIT",
+      "project_license_text_present": false
+    }
+  ],
+  "review": {
+    "status": "pending-maintainer-review",
+    "evidence": null,
+    "gaps_record": "REVIEW-GAPS.md"
+  }
+}

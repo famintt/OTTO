@@ -1,8 +1,16 @@
 //! 节点链接解析(tuic / snell / anytls / vless + 常见协议)与 mihomo 配置生成
 
+use std::collections::{HashMap, HashSet};
+
 use serde_yaml::{Mapping, Value};
 
 use crate::model::Settings;
+
+/// 解析器预算也供订阅下载/导入入口复用,超限时不导入部分节点。
+pub const MAX_URI_BYTES: usize = 16 * 1024;
+pub const MAX_SUBSCRIPTION_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_SUBSCRIPTION_ENTRIES: usize = 10_000;
+const MAX_QUERY_PARAMS: usize = 128;
 
 /// 解析后的节点:名字 + mihomo proxies 条目
 #[derive(Debug, Clone)]
@@ -24,22 +32,37 @@ fn s(v: &str) -> Value {
     Value::String(v.to_string())
 }
 
-fn pct(input: &str) -> String {
+fn pct(input: &str) -> Result<String, String> {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
     let bytes = input.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&input[i + 1..i + 3], 16) {
-                out.push(b);
-                i += 3;
-                continue;
+        if bytes[i] == b'%' {
+            let high = bytes.get(i + 1).and_then(|b| hex(*b));
+            let low = bytes.get(i + 2).and_then(|b| hex(*b));
+            match (high, low) {
+                (Some(high), Some(low)) => out.push((high << 4) | low),
+                _ => return Err("百分号编码无效,应为 % 后跟两位十六进制数字".into()),
             }
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    String::from_utf8_lossy(&out).to_string()
+    let decoded = String::from_utf8(out).map_err(|_| "百分号编码不是有效的 UTF-8")?;
+    if decoded.chars().any(char::is_control) {
+        return Err("链接字段不能包含控制字符".into());
+    }
+    Ok(decoded)
 }
 
 /// 拆出 scheme://userinfo@host:port?query#fragment
@@ -54,7 +77,7 @@ struct Parts {
 fn split_uri(uri: &str) -> Result<Parts, String> {
     let (_, rest) = uri.split_once("://").ok_or("缺少 scheme://")?;
     let (before_frag, frag) = match rest.split_once('#') {
-        Some((a, b)) => (a, pct(b)),
+        Some((a, b)) => (a, pct(b)?),
         None => (rest, String::new()),
     };
     let (main, query) = match before_frag.split_once('?') {
@@ -62,39 +85,52 @@ fn split_uri(uri: &str) -> Result<Parts, String> {
         None => (before_frag, ""),
     };
     let (userinfo, hostport) = match main.rsplit_once('@') {
-        Some((a, b)) => (pct(a), b.to_string()),
-        None => (String::new(), main.to_string()),
+        Some((a, b)) => (pct(a)?, b),
+        None => (String::new(), main),
     };
-    // host 可能是 [ipv6]:port
+    // 允许常见分享链接在 authority 后带一个根路径 /。
+    let hostport = hostport.strip_suffix('/').unwrap_or(hostport);
     let (host, port) = if let Some(inner) = hostport.strip_prefix('[') {
         let (h, p) = inner.split_once(']').ok_or("IPv6 地址缺少 ]")?;
-        (h.to_string(), p.trim_start_matches(':').parse::<u16>().unwrap_or(0))
+        h.parse::<std::net::Ipv6Addr>().map_err(|_| "IPv6 地址无效")?;
+        (h, p.strip_prefix(':').ok_or("端口无效")?)
     } else {
-        match hostport.rsplit_once(':') {
-            Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| "端口无效")?),
-            None => (hostport.clone(), 0),
+        let (h, p) = hostport.rsplit_once(':').ok_or("地址或端口无效")?;
+        if h.chars().any(|c| c.is_whitespace() || c.is_control() || ":[]@/\\%".contains(c)) {
+            return Err("地址无效,IPv6 地址必须使用方括号".into());
         }
+        (h, p)
     };
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("端口无效".into());
+    }
+    let port = port.parse::<u16>().map_err(|_| "端口无效")?;
     if host.is_empty() || port == 0 {
         return Err("地址或端口无效".into());
     }
-    let query = query
-        .split('&')
-        .filter(|kv| !kv.is_empty())
-        .map(|kv| match kv.split_once('=') {
-            Some((k, v)) => (k.to_ascii_lowercase(), pct(v)),
-            None => (kv.to_ascii_lowercase(), String::new()),
-        })
-        .collect();
+    let mut params = Vec::new();
+    for kv in query.split('&').filter(|kv| !kv.is_empty()) {
+        if params.len() >= MAX_QUERY_PARAMS {
+            return Err("链接查询参数过多".into());
+        }
+        let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
+        params.push((pct(key)?.to_ascii_lowercase(), pct(value)?));
+    }
+    let host = host.to_string();
+    let query = params;
     Ok(Parts { userinfo, host, port, query, frag })
 }
 
 fn get<'a>(q: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    q.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).filter(|v| !v.is_empty())
+    q.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str()).filter(|v| !v.is_empty())
 }
 
 fn truthy(q: &[(String, String)], key: &str) -> bool {
     matches!(get(q, key), Some(v) if v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn insecure(q: &[(String, String)]) -> bool {
+    ["insecure", "allowInsecure", "allow_insecure"].iter().any(|key| truthy(q, key))
 }
 
 fn alpn_list(v: &str) -> Value {
@@ -146,7 +182,7 @@ fn parse_tuic(p: &Parts) -> Result<Node, String> {
     if truthy(&p.query, "disable_sni") || truthy(&p.query, "disable-sni") {
         m.insert(s("disable-sni"), Value::Bool(true));
     }
-    if truthy(&p.query, "allow_insecure") || truthy(&p.query, "insecure") || truthy(&p.query, "allowInsecure") {
+    if insecure(&p.query) {
         m.insert(s("skip-cert-verify"), Value::Bool(true));
     }
     if let Some(v) = get(&p.query, "heartbeat_interval").or_else(|| get(&p.query, "heartbeat-interval")) {
@@ -206,7 +242,7 @@ fn parse_anytls(p: &Parts) -> Result<Node, String> {
     if let Some(v) = get(&p.query, "fp").or_else(|| get(&p.query, "client-fingerprint")) {
         m.insert(s("client-fingerprint"), s(v));
     }
-    if truthy(&p.query, "insecure") || truthy(&p.query, "allowInsecure") || truthy(&p.query, "allow_insecure") {
+    if insecure(&p.query) {
         m.insert(s("skip-cert-verify"), Value::Bool(true));
     }
     Ok(Node { name: name_of(p, "AnyTLS 节点"), body: m })
@@ -252,7 +288,7 @@ fn parse_vless(p: &Parts) -> Result<Node, String> {
             m.insert(s("reality-opts"), Value::Mapping(r));
         }
     }
-    if truthy(&p.query, "allowInsecure") || truthy(&p.query, "insecure") {
+    if insecure(&p.query) {
         m.insert(s("skip-cert-verify"), Value::Bool(true));
     }
 
@@ -301,7 +337,7 @@ fn parse_trojan(p: &Parts) -> Result<Node, String> {
     if let Some(v) = get(&p.query, "sni").or_else(|| get(&p.query, "peer")) {
         m.insert(s("sni"), s(v));
     }
-    if truthy(&p.query, "allowInsecure") || truthy(&p.query, "insecure") {
+    if insecure(&p.query) {
         m.insert(s("skip-cert-verify"), Value::Bool(true));
     }
     let net = get(&p.query, "type").unwrap_or("tcp");
@@ -329,44 +365,219 @@ pub fn b64_encode(data: &[u8]) -> String {
 }
 
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
+    if input.len() > MAX_SUBSCRIPTION_BYTES {
+        return None;
+    }
     const STD: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     const URL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let table: &[u8] = if input.contains('-') || input.contains('_') { URL } else { STD };
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
     let mut buf: u32 = 0;
     let mut bits = 0;
+    let mut symbols = 0;
+    let mut padding = 0;
     for c in input.bytes() {
-        if c == b'=' || c == b'\n' || c == b'\r' || c == b' ' {
+        if c.is_ascii_whitespace() {
             continue;
         }
+        if c == b'=' {
+            padding += 1;
+            if padding > 2 {
+                return None;
+            }
+            continue;
+        }
+        if padding != 0 {
+            return None;
+        }
         let val = table.iter().position(|&x| x == c)? as u32;
+        symbols += 1;
         buf = (buf << 6) | val;
         bits += 6;
         if bits >= 8 {
             bits -= 8;
             out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
         }
+    }
+    if symbols % 4 == 1 || buf != 0 || (padding != 0 && (symbols + padding) % 4 != 0) {
+        return None;
     }
     Some(out)
 }
 
+fn decode_link_base64(value: &str) -> Result<String, String> {
+    let bytes = b64_decode(value).ok_or("节点 Base64 编码无效")?;
+    let value = String::from_utf8(bytes).map_err(|_| "节点 Base64 不是有效 UTF-8")?;
+    Ok(value)
+}
+
+/// SIP002 userinfo (明文或 Base64) 及旧式整段 Base64 SS 分享链接。
+fn parse_ss(uri: &str) -> Result<Node, String> {
+    let rest = uri.split_once("://").unwrap().1;
+    let main_end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let main = &rest[..main_end];
+    let mut p = if main.contains('@') { split_uri(uri)? } else {
+        let decoded = decode_link_base64(main)?;
+        let (auth, host) = decoded.rsplit_once('@').ok_or("ss 缺少地址")?;
+        let mut p = split_uri(&format!("ss://placeholder@{host}{}", &rest[main_end..]))?;
+        p.userinfo = auth.to_string();
+        p
+    };
+    if !p.userinfo.contains(':') { p.userinfo = decode_link_base64(&p.userinfo)?; }
+    if p.userinfo.chars().any(char::is_control) { return Err("ss 认证信息不能包含控制字符".into()); }
+    let (cipher, password) = p.userinfo.split_once(':').ok_or("ss 缺少加密方式或密码")?;
+    if cipher.is_empty() || password.is_empty() { return Err("ss 缺少加密方式或密码".into()); }
+    let mut m = Mapping::new();
+    m.insert(s("type"), s("ss"));
+    host_port(&mut m, &p);
+    m.insert(s("cipher"), s(cipher));
+    m.insert(s("password"), s(password));
+    m.insert(s("udp"), Value::Bool(true));
+    if let Some(plugin) = get(&p.query, "plugin") {
+        let mut fields = plugin.split(';');
+        let plugin = match fields.next().unwrap_or("") {
+            "obfs-local" | "simple-obfs" => "obfs",
+            "v2ray-plugin" => "v2ray-plugin",
+            _ => return Err("ss 插件暂不支持,请使用 Clash 格式订阅".into()),
+        };
+        let mut options = Mapping::new();
+        for field in fields.filter(|field| !field.is_empty()) {
+            let (key, value) = field.split_once('=').unwrap_or((field, ""));
+            let key = match (plugin, key) { ("obfs", "obfs") => "mode", ("obfs", "obfs-host") => "host", _ => key };
+            options.insert(s(key), if value.is_empty() { Value::Bool(true) } else { s(value) });
+        }
+        m.insert(s("plugin"), s(plugin));
+        m.insert(s("plugin-opts"), Value::Mapping(options));
+    }
+    Ok(Node { name: name_of(&p, "Shadowsocks 节点"), body: m })
+}
+
+/// v2rayN / v2rayNG 的 vmess://Base64(JSON) 分享格式。
+fn parse_vmess(uri: &str) -> Result<Node, String> {
+    let rest = uri.split_once("://").unwrap().1;
+    let (encoded, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let decoded = decode_link_base64(&pct(encoded)?)?;
+    let value: serde_json::Value = serde_json::from_str(&decoded).map_err(|_| "vmess JSON 无效")?;
+    let field = |key: &str| -> String {
+        value.get(key).and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string()))).unwrap_or_default()
+    };
+    for key in ["add", "id", "ps", "net", "host", "path", "sni", "scy", "tls", "alpn", "fp"] {
+        if field(key).chars().any(char::is_control) { return Err("vmess 字段不能包含控制字符".into()); }
+    }
+    let host = field("add");
+    let authority = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host };
+    if authority.contains(['@', '?', '#']) { return Err("vmess 地址无效".into()); }
+    let p = split_uri(&format!("vmess://{authority}:{}", field("port")))?;
+    let uuid = field("id");
+    if uuid.is_empty() { return Err("vmess 缺少 uuid".into()); }
+    let alter_id = match value.get("aid") {
+        None => 0,
+        Some(_) => field("aid").parse::<u32>().map_err(|_| "vmess alterId 无效")?,
+    };
+    let cipher = field("scy");
+    let mut m = Mapping::new();
+    m.insert(s("type"), s("vmess"));
+    host_port(&mut m, &p);
+    m.insert(s("uuid"), s(&uuid));
+    m.insert(s("alterId"), Value::Number(alter_id.into()));
+    m.insert(s("cipher"), s(if cipher.is_empty() { "auto" } else { &cipher }));
+    m.insert(s("udp"), Value::Bool(true));
+    let tls = field("tls");
+    if tls == "tls" || tls == "1" || tls == "true" {
+        m.insert(s("tls"), Value::Bool(true));
+        let sni = field("sni");
+        if !sni.is_empty() { m.insert(s("servername"), s(&sni)); }
+        let alpn = field("alpn");
+        if !alpn.is_empty() { m.insert(s("alpn"), alpn_list(&alpn)); }
+        let fp = field("fp");
+        if !fp.is_empty() { m.insert(s("client-fingerprint"), s(&fp)); }
+    } else if !tls.is_empty() && tls != "none" && tls != "0" && tls != "false" {
+        return Err("vmess TLS 类型暂不支持,请使用 Clash 格式订阅".into());
+    }
+    if matches!(field("allowInsecure").as_str(), "1" | "true") || value.get("allowInsecure").and_then(|v| v.as_bool()) == Some(true) {
+        m.insert(s("skip-cert-verify"), Value::Bool(true));
+    }
+    let network = field("net");
+    match network.as_str() {
+        "" | "tcp" => {
+            if !matches!(field("type").as_str(), "" | "none") { return Err("vmess TCP 伪装暂不支持,请使用 Clash 格式订阅".into()); }
+        }
+        "ws" | "h2" | "http" | "grpc" => {
+            let net = if network == "http" { "h2" } else { &network };
+            m.insert(s("network"), s(net));
+            let mut opts = Mapping::new();
+            let path = field("path");
+            let host = field("host");
+            match net {
+                "ws" => {
+                    opts.insert(s("path"), s(if path.is_empty() { "/" } else { &path }));
+                    if !host.is_empty() { let mut headers = Mapping::new(); headers.insert(s("Host"), s(&host)); opts.insert(s("headers"), Value::Mapping(headers)); }
+                }
+                "h2" => {
+                    opts.insert(s("path"), s(if path.is_empty() { "/" } else { &path }));
+                    if !host.is_empty() { opts.insert(s("host"), alpn_list(&host)); }
+                }
+                "grpc" => { opts.insert(s("grpc-service-name"), s(&path)); }
+                _ => unreachable!(),
+            }
+            m.insert(s(&format!("{net}-opts")), Value::Mapping(opts));
+        }
+        _ => return Err("vmess 传输类型暂不支持,请使用 Clash 格式订阅".into()),
+    }
+    let name = if fragment.is_empty() { field("ps") } else { pct(fragment)? };
+    Ok(Node { name: if name.is_empty() { "VMess 节点".into() } else { name }, body: m })
+}
+
+fn parse_hysteria2(p: &Parts) -> Result<Node, String> {
+    if p.userinfo.is_empty() { return Err("hysteria2 缺少认证信息".into()); }
+    let mut m = Mapping::new();
+    m.insert(s("type"), s("hysteria2"));
+    host_port(&mut m, p);
+    m.insert(s("password"), s(&p.userinfo));
+    if let Some(v) = get(&p.query, "sni").or_else(|| get(&p.query, "peer")) { m.insert(s("sni"), s(v)); }
+    if insecure(&p.query) { m.insert(s("skip-cert-verify"), Value::Bool(true)); }
+    if let Some(v) = get(&p.query, "alpn") { m.insert(s("alpn"), alpn_list(v)); }
+    if let Some(v) = get(&p.query, "obfs") {
+        if v != "salamander" { return Err("hysteria2 混淆类型无效".into()); }
+        let password = get(&p.query, "obfs-password").ok_or("hysteria2 缺少混淆密码")?;
+        m.insert(s("obfs"), s(v));
+        m.insert(s("obfs-password"), s(password));
+    }
+    for key in ["up", "down"] { if let Some(v) = get(&p.query, key) { m.insert(s(key), s(v)); } }
+    Ok(Node { name: name_of(p, "Hysteria2 节点"), body: m })
+}
+
 /// 单个链接 → 节点
 pub fn parse_uri(uri: &str) -> Result<Node, String> {
+    if uri.len() > MAX_URI_BYTES {
+        return Err("节点链接超过 16 KiB 上限".into());
+    }
     let uri = uri.trim();
-    let scheme = uri.split("://").next().unwrap_or("").to_ascii_lowercase();
+    let (scheme, _) = uri.split_once("://").ok_or("缺少 scheme://")?;
+    // 不支持的协议不进入任何字段解码,也不在错误中回显凭据。
+    if !["tuic", "snell", "anytls", "vless", "trojan", "ss", "vmess", "hysteria2", "hy2"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) {
+        return Err("暂不支持的协议".into());
+    }
+    if scheme.eq_ignore_ascii_case("ss") { return parse_ss(uri); }
+    if scheme.eq_ignore_ascii_case("vmess") { return parse_vmess(uri); }
     let p = split_uri(uri)?;
-    match scheme.as_str() {
+    match scheme.to_ascii_lowercase().as_str() {
         "tuic" => parse_tuic(&p),
         "snell" => parse_snell(&p),
         "anytls" => parse_anytls(&p),
         "vless" => parse_vless(&p),
         "trojan" => parse_trojan(&p),
-        other => Err(format!("暂不支持的协议: {other}")),
+        "hysteria2" | "hy2" => parse_hysteria2(&p),
+        _ => Err("暂不支持的协议".into()),
     }
 }
 
 /// 订阅正文 → 原始链接列表(自动识别 base64)
 pub fn extract_uris(body: &str) -> Vec<String> {
+    if body.len() > MAX_SUBSCRIPTION_BYTES {
+        return Vec::new();
+    }
     let mut text = body.trim().to_string();
     if !text.contains("://") {
         if let Some(raw) = b64_decode(&text) {
@@ -375,37 +586,19 @@ pub fn extract_uris(body: &str) -> Vec<String> {
             }
         }
     }
-    text.lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| {
-            let l = l.to_ascii_lowercase();
-            l.contains("://")
-        })
-        .collect()
+    let mut uris = Vec::new();
+    for line in text.lines().map(str::trim).filter(|line| line.contains("://")) {
+        if line.len() > MAX_URI_BYTES || uris.len() >= MAX_SUBSCRIPTION_ENTRIES {
+            return Vec::new();
+        }
+        uris.push(line.to_string());
+    }
+    uris
 }
 
 /// 订阅正文 → 节点列表(支持 base64 编码与明文,按行)
 pub fn parse_text(body: &str) -> Vec<Node> {
-    let mut text = body.trim().to_string();
-    if !text.contains("://") {
-        if let Some(raw) = b64_decode(&text) {
-            if let Ok(decoded) = String::from_utf8(raw) {
-                text = decoded;
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let l = line.trim();
-        if !l.contains("://") {
-            continue;
-        }
-        match parse_uri(l) {
-            Ok(n) => out.push(n),
-            Err(e) => eprintln!("跳过节点: {l:.40} -> {e}"),
-        }
-    }
-    out
+    extract_uris(body).iter().filter_map(|line| parse_uri(line).ok()).collect()
 }
 
 /// 订阅正文 → 只保留本客户端能解析的节点链接
@@ -426,6 +619,9 @@ pub fn otter_uris(body: &str) -> Vec<String> {
 
 /// 订阅正文是 Clash 配置(YAML)时,取出 proxies 列表(字段原样保留,交给内核解释)
 pub fn clash_proxies(body: &str) -> Vec<Value> {
+    if body.len() > MAX_SUBSCRIPTION_BYTES {
+        return Vec::new();
+    }
     let direct = clash_proxies_of(body);
     if !direct.is_empty() {
         return direct;
@@ -448,24 +644,105 @@ fn clash_proxies_of(body: &str) -> Vec<Value> {
         return Vec::new();
     };
     match map.get(&s("proxies")) {
-        Some(Value::Sequence(seq)) => seq.iter().filter(|v| v.is_mapping()).cloned().collect(),
+        Some(Value::Sequence(seq)) if seq.len() <= MAX_SUBSCRIPTION_ENTRIES => {
+            seq.iter().filter(|v| v.is_mapping()).cloned().collect()
+        }
         _ => Vec::new(),
     }
 }
 
-/// 同一订阅里重名节点加序号,避免 mihomo 报错
-pub fn dedupe(nodes: &mut [Node]) {
-    let mut seen: Vec<String> = Vec::new();
-    for n in nodes.iter_mut() {
-        let mut candidate = n.name.clone();
-        let mut i = 2;
-        while seen.contains(&candidate) {
-            candidate = format!("{} {}", n.name, i);
-            i += 1;
+/// Explain formats which cannot supply inline nodes; never include subscription secrets.
+pub fn empty_subscription_hint(body: &str) -> &'static str {
+    if body.len() <= MAX_SUBSCRIPTION_BYTES {
+        let decoded = b64_decode(body.trim()).and_then(|bytes| String::from_utf8(bytes).ok());
+        for text in [Some(body), decoded.as_deref()].into_iter().flatten() {
+            if let Ok(value) = serde_yaml::from_str::<Value>(text) {
+                if value.get("proxy-providers").and_then(Value::as_mapping).map(|providers| !providers.is_empty()).unwrap_or(false) {
+                    return "这份 Clash 配置只有 proxy-providers，节点需由内核加载 provider；OTTO 当前导入需要内联 proxies，请改用含 proxies 的 Clash 订阅或 URI 节点订阅";
+                }
+                if value.get("outbounds").is_some() {
+                    return "这份是 sing-box 格式，请在订阅服务中切换为 Clash 格式后重新导入";
+                }
+            }
         }
-        seen.push(candidate.clone());
-        n.name = candidate;
+        if body.trim_start().starts_with('{') { return "返回的是 JSON，不是节点列表；请确认链接是订阅地址（带 token）"; }
     }
+    "订阅里没有有效节点；支持 SS/VMess/Hysteria2(hy2)/TUIC/Snell/AnyTLS/VLESS/Trojan/otter 或 Clash proxies，请检查分享格式或改用 Clash 订阅"
+}
+
+fn unique_name(raw: &str, seen: &mut HashSet<String>, next: &mut HashMap<String, usize>) -> String {
+    if seen.insert(raw.to_string()) {
+        return raw.to_string();
+    }
+    let suffix = next.entry(raw.to_string()).or_insert(2);
+    loop {
+        let candidate = format!("{} {}", raw, suffix);
+        *suffix += 1;
+        if seen.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+}
+
+/// 同一订阅里重名节点加序号,避免 mihomo 报错;重复名称只查找一次各序号。
+pub fn dedupe(nodes: &mut [Node]) {
+    let mut seen = HashSet::new();
+    let mut next = HashMap::new();
+    for node in nodes {
+        node.name = unique_name(&node.name, &mut seen, &mut next);
+    }
+}
+
+/// 启动、停机预览与预选共用相同输入及最终命名路径。
+pub fn profile_inputs(profile: &crate::model::Profile) -> Result<(Vec<Node>, Vec<Value>, Vec<String>), String> {
+    let mut nodes = Vec::new();
+    for (index, uri) in profile.nodes.iter().enumerate() {
+        nodes.push(parse_uri(uri).map_err(|e| format!("第 {} 个节点无效: {e}", index + 1))?);
+    }
+    dedupe(&mut nodes);
+    let clash = profile.clash_yaml.as_deref().map(clash_proxies).unwrap_or_default();
+    let mut seen = HashSet::new();
+    let links: Vec<String> = profile.otter_links.iter().map(|link| link.trim()).filter(|link| !link.is_empty())
+        .filter(|link| seen.insert((*link).to_string())).map(str::to_string).collect();
+    if nodes.is_empty() && clash.is_empty() && links.is_empty() {
+        if let Some(body) = profile.clash_yaml.as_deref() { return Err(empty_subscription_hint(body).into()); }
+    }
+    Ok((nodes, clash, links))
+}
+
+pub fn preview_otter(links: &[String]) -> Vec<(String, u16)> {
+    links.iter().enumerate().map(|(index, _)| {
+        (if index == 0 { "Otter".into() } else { format!("Otter {}", index + 1) }, 1080)
+    }).collect()
+}
+
+pub fn preview_nodes(settings: &Settings, profile: &crate::model::Profile) -> Result<Vec<crate::model::ProxyNode>, String> {
+    let (nodes, clash, links) = profile_inputs(profile)?;
+    if nodes.is_empty() && clash.is_empty() && links.is_empty() { return Ok(Vec::new()); }
+    // 直接使用启动配置的最终成员列表，包含重名/保留名处理、Otter 和 DIRECT。
+    let text = build_config_checked(settings, &nodes, &clash, &preview_otter(&links), None)?;
+    let config: Value = serde_yaml::from_str(&text).map_err(|_| "读取节点预览失败")?;
+    let members = config["proxy-groups"].as_sequence().and_then(|groups| groups.last())
+        .and_then(|group| group["proxies"].as_sequence()).ok_or("节点选择组不存在")?;
+    let selected = members.first().and_then(Value::as_str).unwrap_or("");
+    let entries = config["proxies"].as_sequence().ok_or("节点列表无效")?;
+    let kinds: HashMap<&str, &str> = entries.iter().filter_map(|entry| {
+        Some((entry["name"].as_str()?, entry["type"].as_str()?))
+    }).collect();
+    Ok(members.iter().filter_map(|member| member.as_str()).map(|name| crate::model::ProxyNode {
+        name: name.into(), group: "节点选择".into(), delay: None, selected: name == selected, selectable: true,
+        kind: match name { "自动选择" => "URLTest", "DIRECT" => "Direct", _ => kinds.get(name).copied().unwrap_or("Clash") }.into(),
+    }).collect())
+}
+
+/// 仅返回候选设置；调用方负责版本、持久化和运行会话事务。
+pub fn selection_candidate(settings: &Settings, profiles: &[crate::model::Profile], group: &str, name: &str) -> Result<Settings, String> {
+    if group != "节点选择" { return Err("该代理组由内核自动选择，请在「节点选择」组预选节点".into()); }
+    let profile = profiles.iter().find(|profile| profile.id == settings.active_profile).ok_or("请先在订阅页启用一份含节点的配置")?;
+    if !preview_nodes(settings, profile)?.iter().any(|node| node.name == name) { return Err("所选节点已不在当前配置中，请刷新后重试".into()); }
+    let mut candidate = settings.clone();
+    candidate.proxy_selections.insert(profile.id, name.to_string());
+    Ok(candidate)
 }
 
 /// 生成完整 config.yaml
@@ -486,6 +763,47 @@ pub fn build_config_full(
     otter: &[(String, u16)],
     tun_fd: Option<i32>,
 ) -> String {
+    render_config(settings, nodes, clash, otter, tun_fd).unwrap_or_default()
+}
+
+/// 内核启动/重载使用此入口:没有出口时返回错误,不把代理请求隐式改为直连。
+/// Clash 节点只检查结构和 type,保留协议扩展字段,完整协议验证仍由内核负责。
+pub fn build_config_checked(
+    settings: &Settings,
+    nodes: &[Node],
+    clash: &[Value],
+    otter: &[(String, u16)],
+    tun_fd: Option<i32>,
+) -> Result<String, String> {
+    let count = nodes.len().saturating_add(clash.len()).saturating_add(otter.len());
+    if count == 0 {
+        return Err("没有可用代理出口,请检查当前配置及 Otter 是否已就绪".into());
+    }
+    if count > MAX_SUBSCRIPTION_ENTRIES {
+        return Err("代理出口数量超过 10000 上限".into());
+    }
+    if nodes.iter().any(|node| node_kind(node).trim().is_empty()) {
+        return Err("节点缺少协议类型".into());
+    }
+    if clash.iter().any(|value| {
+        value.as_mapping().and_then(|map| map.get(&s("type"))).and_then(Value::as_str)
+            .map_or(true, |kind| kind.trim().is_empty())
+    }) {
+        return Err("Clash 节点必须是包含 type 的映射".into());
+    }
+    if otter.iter().any(|(_, port)| *port == 0) {
+        return Err("Otter SOCKS 出口端口无效".into());
+    }
+    render_config(settings, nodes, clash, otter, tun_fd)
+}
+
+fn render_config(
+    settings: &Settings,
+    nodes: &[Node],
+    clash: &[Value],
+    otter: &[(String, u16)],
+    tun_fd: Option<i32>,
+) -> Result<String, String> {
     let mut root = Mapping::new();
     let put = |m: &mut Mapping, k: &str, v: Value| {
         m.insert(s(k), v);
@@ -507,7 +825,8 @@ pub fn build_config_full(
     put(&mut root, "tcp-concurrent", Value::Bool(true));
 
     let mut profile = Mapping::new();
-    profile.insert(s("store-selected"), Value::Bool(true));
+    // App-owned per-profile choice must win over an old core cache.
+    profile.insert(s("store-selected"), Value::Bool(false));
     profile.insert(s("store-fake-ip"), Value::Bool(true));
     put(&mut root, "profile", Value::Mapping(profile));
 
@@ -552,10 +871,15 @@ pub fn build_config_full(
 
     let mut proxies: Vec<Value> = Vec::new();
     let mut names: Vec<Value> = Vec::new();
+    // 节点、生成的代理组和 mihomo 内置项共用命名空间,先占用保留名。
+    let mut seen: HashSet<String> = ["自动选择", "节点选择", "DIRECT", "REJECT", "GLOBAL"]
+        .into_iter().map(str::to_string).collect();
+    let mut next = HashMap::new();
     for n in nodes {
         let mut body = n.body.clone();
-        body.insert(s("name"), s(&n.name));
-        names.push(s(&n.name));
+        let name = unique_name(&n.name, &mut seen, &mut next);
+        body.insert(s("name"), s(&name));
+        names.push(s(&name));
         proxies.push(Value::Mapping(body));
     }
     // Clash 订阅来的节点原样并入(名称冲突时加序号,避免内核报错)
@@ -567,25 +891,21 @@ pub fn build_config_full(
                 .and_then(|v| v.as_str())
                 .unwrap_or("节点")
                 .to_string();
-            let mut candidate = raw.clone();
-            let mut i = 2;
-            while names.iter().any(|v| v.as_str() == Some(candidate.as_str())) {
-                candidate = format!("{} {}", raw, i);
-                i += 1;
-            }
+            let candidate = unique_name(&raw, &mut seen, &mut next);
             m.insert(s("name"), s(&candidate));
             names.push(s(&candidate));
         }
         proxies.push(item);
     }
     for (name, port) in otter {
+        let name = unique_name(name, &mut seen, &mut next);
         let mut ot = Mapping::new();
-        ot.insert(s("name"), s(name));
+        ot.insert(s("name"), s(&name));
         ot.insert(s("type"), s("socks5"));
         ot.insert(s("server"), s("127.0.0.1"));
         ot.insert(s("port"), Value::Number((*port).into()));
         ot.insert(s("udp"), Value::Bool(true));
-        names.push(s(name));
+        names.push(s(&name));
         proxies.push(Value::Mapping(ot));
     }
     put(&mut root, "proxies", Value::Sequence(proxies));
@@ -607,13 +927,19 @@ pub fn build_config_full(
         let mut members = vec![s("自动选择")];
         members.extend(names.clone());
         members.push(s("DIRECT"));
+        if let Some(chosen) = settings.proxy_selections.get(&settings.active_profile) {
+            if let Some(index) = members.iter().position(|member| member.as_str() == Some(chosen.as_str())) {
+                let member = members.remove(index);
+                members.insert(0, member);
+            }
+        }
         sel.insert(s("proxies"), Value::Sequence(members));
         groups.push(Value::Mapping(sel));
     } else {
         let mut sel = Mapping::new();
         sel.insert(s("name"), s("节点选择"));
         sel.insert(s("type"), s("select"));
-        sel.insert(s("proxies"), Value::Sequence(vec![s("DIRECT")]));
+        sel.insert(s("proxies"), Value::Sequence(vec![s("REJECT")]));
         groups.push(Value::Mapping(sel));
     }
     put(&mut root, "proxy-groups", Value::Sequence(groups));
@@ -626,8 +952,8 @@ pub fn build_config_full(
     put(&mut root, "rules", Value::Sequence(rules));
 
     let mut head = String::from("# 由 OTTO 生成,请勿手工编辑\n");
-    head.push_str(&serde_yaml::to_string(&root).unwrap_or_default());
-    head
+    head.push_str(&serde_yaml::to_string(&root).map_err(|_| "生成代理配置失败")?);
+    Ok(head)
 }
 
 #[cfg(test)]
@@ -657,6 +983,82 @@ mod tests {
         assert_eq!(supported_uris(&body).len(), 3);
         // 明文订阅同样能识别
         assert_eq!(otter_uris("otter://a\notter://b\n").len(), 2);
+    }
+
+    #[test]
+    fn common_uri_protocols_import_from_plain_and_base64_subscriptions() {
+        let ss = format!("ss://{}@ss.example.com:8388#SS", b64_encode(b"aes-128-gcm:secret"));
+        let vmess = format!("vmess://{}", b64_encode(br#"{"v":"2","ps":"VMess","add":"vm.example.com","port":"443","id":"uuid","aid":"0","scy":"auto","net":"ws","path":"/websocket","host":"cdn.example.com","tls":"tls","sni":"tls.example.com","alpn":"h2,http/1.1","fp":"chrome"}"#));
+        let hy2 = "hy2://pa%3Ass@[2001:db8::1]:443?sni=hy.example.com&insecure=1&obfs=salamander&obfs-password=mask#HY2";
+        let body = [ss.as_str(), vmess.as_str(), hy2].join("\n");
+        for subscription in [&body, &b64_encode(body.as_bytes())] {
+            let uris = supported_uris(subscription);
+            assert_eq!(uris.len(), 3, "common protocols must not silently disappear");
+            let nodes = parse_text(subscription);
+            assert_eq!(nodes.iter().map(node_kind).collect::<Vec<_>>(), ["ss", "vmess", "hysteria2"]);
+            let config: Value = serde_yaml::from_str(&build_config_checked(&Settings::default(), &nodes, &[], &[], None).unwrap()).unwrap();
+            assert_eq!(config["proxies"].as_sequence().unwrap().len(), 3);
+        }
+        let value = body_json(&node(&vmess));
+        assert_eq!(value["uuid"], "uuid");
+        assert_eq!(value["alterId"], 0);
+        assert_eq!(value["tls"], true);
+        assert_eq!(value["servername"], "tls.example.com");
+        assert_eq!(value["ws-opts"]["path"], "/websocket");
+        assert_eq!(value["ws-opts"]["headers"]["Host"], "cdn.example.com");
+        let value = body_json(&node(hy2));
+        assert_eq!(value["password"], "pa:ss");
+        assert_eq!(value["server"], "2001:db8::1");
+        assert_eq!(value["obfs-password"], "mask");
+        assert_eq!(value["skip-cert-verify"], true);
+        assert_eq!(node_kind(&node(&hy2.replace("hy2://", "hysteria2://"))), "hysteria2");
+    }
+
+    #[test]
+    fn shadowsocks_share_variants_and_plugins_preserve_credentials() {
+        let auth = b64_encode("aes-256-gcm:密码:p%word@raw".as_bytes()).trim_end_matches('=').replace('+', "-").replace('/', "_");
+        let sip002 = format!("SS://{auth}@[2001:db8::2]:8388/?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dcdn.example.com#%E4%B8%AD%E6%96%87");
+        let n = node(&sip002);
+        assert_eq!(n.name, "中文");
+        let value = body_json(&n);
+        assert_eq!(value["cipher"], "aes-256-gcm");
+        assert_eq!(value["password"], "密码:p%word@raw");
+        assert_eq!(value["plugin"], "obfs");
+        assert_eq!(value["plugin-opts"]["mode"], "http");
+        assert_eq!(value["plugin-opts"]["host"], "cdn.example.com");
+        let legacy = format!("ss://{}#legacy", b64_encode(b"aes-128-gcm:pass:word@ss.example.com:8388"));
+        assert_eq!(body_json(&node(&legacy))["password"], "pass:word");
+        let plain = node("ss://aes-128-gcm:pass%40word@example.com:443#plain");
+        assert_eq!(body_json(&plain)["password"], "pass@word");
+        let plugin = body_json(&node("ss://aes-128-gcm:password@example.com:443?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Btls%3Bhost%3Dcdn.example.com"));
+        assert_eq!(plugin["plugin-opts"]["tls"], true);
+        assert_eq!(plugin["plugin-opts"]["mode"], "websocket");
+    }
+
+    #[test]
+    fn vmess_transport_variants_and_pretty_json_are_validated() {
+        for (network, key) in [("grpc", "grpc-opts"), ("h2", "h2-opts"), ("http", "h2-opts"), ("tcp", "")] {
+            let json = serde_json::json!({"add":"2001:db8::3","port":443,"id":"uuid","aid":0,"net":network,"path":"service","host":"cdn.example.com"});
+            let uri = format!("vmess://{}#custom", b64_encode(serde_json::to_string_pretty(&json).unwrap().as_bytes()));
+            let n = node(&uri);
+            let value = body_json(&n);
+            assert_eq!(n.name, "custom");
+            assert_eq!(value["server"], "2001:db8::3");
+            if !key.is_empty() { assert!(value.get(key).is_some()); }
+        }
+        for json in [
+            serde_json::json!({"add":"host","port":0,"id":"uuid"}),
+            serde_json::json!({"add":"host","port":443,"id":"uuid","net":"kcp"}),
+            serde_json::json!({"add":"host","port":443,"id":"uuid","type":"http"}),
+            serde_json::json!({"add":"host","port":443,"id":"uuid","ps":"bad\nname"}),
+            serde_json::json!({"add":"host?injected=1","port":443,"id":"uuid"}),
+        ] {
+            assert!(parse_uri(&format!("vmess://{}", b64_encode(json.to_string().as_bytes()))).is_err());
+        }
+        for uri in ["ss://abc@example.com:8388", "ss://aes-128-gcm:@host:443", "vmess://AAAA", "hy2://@host:443", "hy2://secret@host:443?obfs=salamander", "hy2://secret@host:443?obfs=unknown"] {
+            let error = parse_uri(uri).unwrap_err();
+            assert!(!error.contains("secret"));
+        }
     }
 
     #[test]
@@ -766,10 +1168,6 @@ rules:
             assert!(list.contains(&"HK 01 2"));
             assert!(list.contains(&"Otter"));
         }
-        if let Some(dir) = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
-            let _ = std::fs::create_dir_all(dir.join(".logs"));
-            let _ = std::fs::write(dir.join(".logs/test-clash.yaml"), &text);
-        }
     }
 
     #[test]
@@ -816,17 +1214,223 @@ rules:
         assert_eq!(val["external-controller"].as_str().unwrap(), "127.0.0.1:9090");
         assert_eq!(val["mixed-port"].as_u64().unwrap(), 7890);
 
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.logs");
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("test-config.yaml"), &text);
+    }
+
+
+    #[test]
+    fn malformed_percent_fields_return_errors() {
+        for malformed in ["%", "%A", "%GG", "%中", "%😀", "%FF", "%C3%28", "%00", "%0A"] {
+            for uri in [
+                format!("vless://id@example.com:443#{malformed}"),
+                format!("vless://id@example.com:443?path={malformed}"),
+                format!("vless://id@example.com:443?{malformed}=value"),
+                format!("vless://{malformed}@example.com:443"),
+            ] {
+                assert!(parse_uri(&uri).is_err(), "畸形编码必须返回错误: {uri}");
+                assert!(supported_uris(&uri).is_empty());
+            }
+        }
+        assert_eq!(parse_uri("unsupported://id@example.com:443#%中").unwrap_err(), "暂不支持的协议");
+        assert!(parse_uri("missing-scheme").is_err());
+    }
+
+    #[test]
+    fn strict_percent_bytes_and_unicode_never_panic() {
+        // 穷举每个双字节百分号序列,直接核对严格 UTF-8 和控制字符策略。
+        for first in 0..=u8::MAX {
+            for second in 0..=u8::MAX {
+                let encoded = format!("%{first:02X}%{second:02X}");
+                let expected = String::from_utf8(vec![first, second]);
+                match expected {
+                    Ok(text) if !text.chars().any(char::is_control) => assert_eq!(pct(&encoded).unwrap(), text),
+                    _ => assert!(pct(&encoded).is_err()),
+                }
+            }
+        }
+        // 固定种子生成 Unicode 字段,普通测试和 panic=abort 探针都可直接调用解析器。
+        let mut seed = 0x19A2_B3C4_u32;
+        for _ in 0..4096 {
+            let mut field = String::from("%");
+            for _ in 0..12 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                field.push(char::from_u32(seed % 0x11_0000).unwrap_or('中'));
+            }
+            for prefix in ["vless://id@example.com:443#", "vless://id@example.com:443?path=", "unsupported://"] {
+                let _ = parse_uri(&format!("{prefix}{field}"));
+            }
+        }
+    }
+
+    #[test]
+    fn unicode_ipv6_and_encoded_delimiters_stay_compatible() {
+        let n = node("VLESS://id@[2001:db8::1]:443/?TyPe=ws&PaTh=%2Fws%3Fed%3D2048+raw&HoSt=CDN.Example#%E4%B8%AD%E6%96%87😀");
+        let value = body_json(&n);
+        assert_eq!(n.name, "中文😀");
+        assert_eq!(value["server"], "2001:db8::1");
+        assert_eq!(value["ws-opts"]["path"], "/ws?ed=2048+raw");
+        assert_eq!(value["ws-opts"]["headers"]["Host"], "CDN.Example");
+        assert_eq!(body_json(&node("trojan://pa%40ss%3Aword@example.com:443#literal+plus"))["password"], "pa@ss:word");
+        assert_eq!(pct("%252F").unwrap(), "%2F");
+        for authority in ["[2001:db8::1]443", "[2001:db8::1]::443", "[invalid]:443", "2001:db8::1:443", "host:+443", "host:0", "host:65536", "host:443/path"] {
+            assert!(parse_uri(&format!("vless://id@{authority}")).is_err(), "无效 authority: {authority}");
+        }
+    }
+
+    #[test]
+    fn query_key_case_and_insecure_aliases_are_preserved() {
+        for key in ["serviceName", "servicename", "SERVICENAME", "ServiceName", "service%4Eame"] {
+            let value = body_json(&node(&format!("vless://id@example.com:443?TYPE=grpc&{key}=Svc%2FName+中文")));
+            assert_eq!(value["grpc-opts"]["grpc-service-name"], "Svc/Name+中文");
+        }
+        for scheme in ["tuic", "anytls", "vless", "trojan"] {
+            for alias in ["allowInsecure", "ALLOWINSECURE", "allow_insecure", "insecure"] {
+                let value = body_json(&node(&format!("{scheme}://id@example.com:443?{alias}=TrUe")));
+                assert_eq!(value["skip-cert-verify"], true, "{scheme} / {alias}");
+                let value = body_json(&node(&format!("{scheme}://id@example.com:443?{alias}=false")));
+                assert!(value.get("skip-cert-verify").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn subscription_base64_is_strict_and_roundtrips() {
+        for len in 0..=256 {
+            let bytes: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let encoded = b64_encode(&bytes);
+            assert_eq!(b64_decode(&encoded).unwrap(), bytes);
+            let urlsafe = encoded.trim_end_matches('=').replace('+', "-").replace('/', "_");
+            assert_eq!(b64_decode(&format!(" \n{urlsafe}\t\r")).unwrap(), bytes);
+        }
+        for invalid in ["A", "A=", "A===", "AA=", "AB==", "AA=A", "====", "AAA=extra", "AA$A", "中"] {
+            assert!(b64_decode(invalid).is_none(), "无效 base64: {invalid}");
+        }
+        let bytes = b64_encode(&[0xff, 0xfe]);
+        assert!(extract_uris(&bytes).is_empty());
+        assert!(clash_proxies(&bytes).is_empty());
+    }
+
+    #[test]
+    fn parser_budgets_reject_whole_oversized_inputs() {
+        let prefix = "vless://id@example.com:443#";
+        let at_limit = format!("{prefix}{}", "x".repeat(MAX_URI_BYTES - prefix.len()));
+        assert!(parse_uri(&at_limit).is_ok());
+        assert!(parse_uri(&format!("{at_limit}x")).is_err());
+        assert!(extract_uris(&format!("{VLESS}\n{at_limit}x")).is_empty());
+        let max_params = format!("vless://id@example.com:443?{}", vec!["key=value"; MAX_QUERY_PARAMS].join("&"));
+        assert!(parse_uri(&max_params).is_ok());
+        assert!(parse_uri(&format!("{max_params}&extra=value")).is_err());
+        let oversized = "x".repeat(MAX_SUBSCRIPTION_BYTES + 1);
+        assert!(extract_uris(&oversized).is_empty());
+        assert!(clash_proxies(&oversized).is_empty());
+        assert!(b64_decode(&oversized).is_none());
+        let entries = vec!["vless://id@example.com:443"; MAX_SUBSCRIPTION_ENTRIES].join("\n");
+        assert_eq!(extract_uris(&entries).len(), MAX_SUBSCRIPTION_ENTRIES);
+        assert!(extract_uris(&format!("{entries}\nvless://id@example.com:443")).is_empty());
+        let yaml = format!("proxies:\n{}", "- {type: direct}\n".repeat(MAX_SUBSCRIPTION_ENTRIES + 1));
+        assert!(clash_proxies(&yaml).is_empty());
+    }
+
+    #[test]
+    fn checked_config_requires_an_available_exit() {
+        let settings = Settings::default();
+        assert!(build_config_checked(&settings, &[], &[], &[], None).is_err());
+        let mut active = settings.clone();
+        active.active_profile = 42;
+        assert!(build_config_checked(&active, &[], &[], &[], None).is_err());
+        let text = build_config_full(&active, &[], &[], &[], None);
+        let config: Value = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(config["proxy-groups"][0]["proxies"], Value::Sequence(vec![s("REJECT")]));
+        assert_eq!(config["rules"][2].as_str(), Some("MATCH,节点选择"));
+        assert!(build_config_checked(&settings, &[], &[Value::Null], &[], None).is_err());
+        assert!(build_config_checked(&settings, &[], &[Value::Mapping(Mapping::new())], &[], None).is_err());
+        assert!(build_config_checked(&settings, &[], &[], &[("Otter".into(), 0)], None).is_err());
+        assert!(build_config_checked(&settings, &[node(VLESS)], &[], &[], None).is_ok());
+        assert!(build_config_checked(&settings, &[], &clash_proxies(CLASH), &[], None).is_ok());
+        assert!(build_config_checked(&settings, &[], &[], &[("Otter".into(), 17800)], None).is_ok());
+        assert!(build_config_checked(&settings, &vec![node(VLESS); MAX_SUBSCRIPTION_ENTRIES + 1], &[], &[], None).is_err());
+    }
+
+    #[test]
+    fn checked_config_retains_clash_extensions_and_tun_descriptor() {
+        let original = clash_proxies(CLASH);
+        assert_eq!(clash_proxies(&b64_encode(CLASH.as_bytes())), original);
+        let settings = Settings { tun: true, ..Settings::default() };
+        let text = build_config_checked(&settings, &[], &original, &[], Some(57)).unwrap();
+        let config: Value = serde_yaml::from_str(&text).unwrap();
+        for (index, original) in original.iter().enumerate() {
+            let mut expected = original.clone();
+            expected.as_mapping_mut().unwrap().remove(&s("name"));
+            let mut actual = config["proxies"][index].clone();
+            actual.as_mapping_mut().unwrap().remove(&s("name"));
+            assert_eq!(actual, expected, "Clash 字段必须完整保留");
+        }
+        assert_eq!(config["tun"]["file-descriptor"].as_i64(), Some(57));
+        assert_eq!(config["tun"]["auto-route"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn duplicate_names_are_unique_across_all_exit_sources() {
+        let mut nodes = vec![node(VLESS); MAX_SUBSCRIPTION_ENTRIES];
+        dedupe(&mut nodes);
+        assert_eq!(nodes.last().unwrap().name, format!("VLESS-REALITY-WS {}", MAX_SUBSCRIPTION_ENTRIES));
+        let mut uri = node(VLESS);
+        uri.name = "HK 01".into();
+        let text = build_config_checked(&Settings::default(), &[uri], &clash_proxies(CLASH), &[("HK 01".into(), 17800)], None).unwrap();
+        let config: Value = serde_yaml::from_str(&text).unwrap();
+        let proxies = config["proxies"].as_sequence().unwrap();
+        let names: HashSet<&str> = proxies.iter().map(|p| p["name"].as_str().unwrap()).collect();
+        assert_eq!(names.len(), proxies.len());
+        assert!(names.contains("HK 01 4"));
+    }
+
+    #[test]
+    fn generated_names_avoid_reserved_proxies_and_groups() {
+        let reserved = ["自动选择", "节点选择", "DIRECT", "REJECT", "GLOBAL"];
+        let nodes: Vec<Node> = reserved.iter().flat_map(|name| [
+            node(&format!("vless://id@example.com:443#{name}%202")),
+            node(&format!("vless://id@example.com:443#{name}")),
+        ]).collect();
+        let body = format!("proxies:\n{}", reserved.iter().map(|name| {
+            format!("  - {{name: '{name}', type: trojan, server: clash.example.com, port: 443, password: pw}}\n")
+        }).collect::<String>());
+        let clash = clash_proxies(&body);
+        assert_eq!(clash.len(), reserved.len());
+        let otter: Vec<(String, u16)> = reserved.iter().enumerate()
+            .map(|(index, name)| (name.to_string(), 17800 + index as u16)).collect();
+        let text = build_config_checked(&Settings::default(), &nodes, &clash, &otter, None).unwrap();
+        let config: Value = serde_yaml::from_str(&text).unwrap();
+        let proxies = config["proxies"].as_sequence().unwrap();
+        let names: Vec<&str> = proxies.iter().map(|proxy| proxy["name"].as_str().unwrap()).collect();
+        assert_eq!(names.len(), reserved.len() * 4);
+        assert_eq!(names.iter().copied().collect::<HashSet<_>>().len(), names.len());
+        assert!(names.iter().all(|name| !reserved.contains(name)));
+        for (index, name) in reserved.iter().enumerate() {
+            assert_eq!(names[index * 2], format!("{name} 2"));
+            assert_eq!(names[index * 2 + 1], format!("{name} 3"));
+            assert_eq!(names[nodes.len() + index], format!("{name} 4"));
+            assert_eq!(names[nodes.len() + clash.len() + index], format!("{name} 5"));
+        }
+        let groups = config["proxy-groups"].as_sequence().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["name"].as_str(), Some("自动选择"));
+        assert_eq!(groups[1]["name"].as_str(), Some("节点选择"));
+        let auto: Vec<&str> = groups[0]["proxies"].as_sequence().unwrap().iter()
+            .map(|member| member.as_str().unwrap()).collect();
+        assert_eq!(auto, names);
+        let selected: Vec<&str> = groups[1]["proxies"].as_sequence().unwrap().iter()
+            .map(|member| member.as_str().unwrap()).collect();
+        let mut expected = vec!["自动选择"];
+        expected.extend(names);
+        expected.push("DIRECT");
+        assert_eq!(selected, expected);
     }
 
     #[test]
     fn subscription_text_and_base64() {
-        // 明文多协议 + 一条不支持的 ss 链接
+        // 明文多协议 + 一条认证格式无效的 ss 链接
         let body = format!("{VLESS}\n{TUIC}\n{SNELL}\n{ANYTLS}\nss://abc@x.com:8388#SS\n");
         let nodes = parse_text(&body);
-        assert_eq!(nodes.len(), 4, "ss 应被跳过");
+        assert_eq!(nodes.len(), 4, "无效 ss 认证应被跳过");
         assert_eq!(supported_uris(&body).len(), 4, "ss 不应进入订阅节点");
         // base64 订阅("vless://123\" 的 base64)
         let raw = b64_decode("dmxlc3M6Ly8xMjM=").expect("base64 解码失败");

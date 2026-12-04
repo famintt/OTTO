@@ -1,72 +1,64 @@
 #!/usr/bin/env bash
-# 构建 Android 端需要的两块原生件(Linux / macOS / MSYS 都能跑):
-#
-#   core/android/mihomo-amd64            mihomo 内核(可执行;进 APK 时改名为 libmihomo.so)
-#   core/android/mihomo-arm64
-#   core/android/otter/x86_64/libotter_android.so    otter 官方 JNI 库
-#   core/android/otter/arm64-v8a/libotter_android.so
-#
-# 环境变量:
-#   ANDROID_NDK_HOME  必填,例如 D:/Android/Sdk/ndk/29.0.14206865
-#   WORK_DIR          可选,源码检出目录,默认 <repo>/.build
-#   OTTER_REPO        可选,默认 https://github.com/famintt/otter-proxy.git
-#   MIHOMO_TAG        可选,默认 v1.19.34
+# Linux/macOS only. Source identity is reviewed in .github/upstream-lock.json.
+# Use a native Linux ~/work checkout, never WSL /mnt/c or /mnt/d.
 set -euo pipefail
-
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-: "${ANDROID_NDK_HOME:?需要设置 ANDROID_NDK_HOME}"
 WORK="${WORK_DIR:-$ROOT/.build}"
-OTTER_REPO="${OTTER_REPO:-https://github.com/famintt/otter-proxy.git}"
-MIHOMO_TAG="${MIHOMO_TAG:-v1.19.34}"
-OUT="$ROOT/core/android"
-
-# clang 前缀目录(Windows 上是 windows-x86_64,Linux 是 linux-x86_64)
-HOST_TAG=""
-for t in linux-x86_64 darwin-x86_64 windows-x86_64; do
-  if [ -d "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$t" ]; then HOST_TAG="$t"; break; fi
-done
-[ -n "$HOST_TAG" ] || { echo "找不到 NDK 的 llvm prebuilt 目录"; exit 1; }
-BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$HOST_TAG/bin"
-mkdir -p "$WORK" "$OUT/otter/x86_64" "$OUT/otter/arm64-v8a"
-
-echo "==> mihomo $MIHOMO_TAG"
-if [ ! -d "$WORK/mihomo/.git" ]; then
-  git clone --depth 1 --branch "$MIHOMO_TAG" https://github.com/MetaCubeX/mihomo.git "$WORK/mihomo"
+case "$(uname -s)" in
+  Linux) HOST_TAG=linux-x86_64 ;;
+  Darwin) HOST_TAG=darwin-x86_64 ;;
+  *) echo 'Use Linux or macOS with a native checkout.' >&2; exit 1 ;;
+esac
+if [[ "$(uname -s)" == Linux ]]; then
+  case "$ROOT:$WORK" in /mnt/[a-z]/*|*:/mnt/[a-z]/*) echo 'Build in native Linux ~/work, not /mnt drives.' >&2; exit 1 ;; esac
 fi
+if [[ -n "${NDK_HOME:-}" && -n "${ANDROID_NDK_HOME:-}" && "$NDK_HOME" != "$ANDROID_NDK_HOME" ]]; then
+  echo 'NDK_HOME and ANDROID_NDK_HOME disagree.' >&2; exit 1
+fi
+ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${NDK_HOME:-}}"
+: "${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME to Android NDK 29.0.14206865}"
+export ANDROID_NDK_HOME
+BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$HOST_TAG/bin"
+[[ -d "$BIN" ]] || { echo 'Missing NDK LLVM toolchain.' >&2; exit 1; }
+grep -Eq '^Pkg.Revision[[:space:]]*=[[:space:]]*29\.0\.14206865[[:space:]]*$' "$ANDROID_NDK_HOME/source.properties" || {
+  echo 'Android NDK 29.0.14206865 is required.' >&2; exit 1;
+}
+for tool in python3 git go cargo cargo-ndk; do
+  command -v "$tool" >/dev/null || { echo "Missing tool: $tool (install explicitly before building)." >&2; exit 1; }
+done
+# Fails before git clone/fetch or compilation when commits/provenance are absent.
+SOURCE_JSON="$(python3 "$ROOT/scripts/release_tools.py" sources)"
+MIHOMO_COMMIT="$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["mihomo"]["commit"])' "$SOURCE_JSON")"
+OTTER_COMMIT="$(python3 -c 'import json,sys;print(json.loads(sys.argv[1])["otter"]["commit"])' "$SOURCE_JSON")"
+checkout_source() {
+  local url="$1" commit="$2" directory="$3"
+  if [[ -d "$directory/.git" ]]; then
+    [[ -z "$(git -C "$directory" status --porcelain)" ]] || { echo 'Source checkout is dirty; inspect it before rebuilding.' >&2; exit 1; }
+  else
+    # A fresh --no-checkout clone has no worktree yet; validate cleanliness only on reuse.
+    git clone --no-checkout --filter=blob:none "$url" "$directory"
+  fi
+  [[ "$(git -C "$directory" remote get-url origin)" == "$url" ]] || { echo 'Source origin mismatch.' >&2; exit 1; }
+  git -C "$directory" fetch --depth=1 origin "$commit"
+  git -C "$directory" checkout --detach "$commit"
+  [[ "$(git -C "$directory" rev-parse HEAD)" == "$commit" ]] || { echo 'Source commit mismatch.' >&2; exit 1; }
+}
+mkdir -p "$WORK" "$ROOT/core/android/otter"
+checkout_source https://github.com/MetaCubeX/mihomo.git "$MIHOMO_COMMIT" "$WORK/mihomo"
+checkout_source https://github.com/famintt/otter-proxy.git "$OTTER_COMMIT" "$WORK/otter"
+OUT="$ROOT/core/android"
 cd "$WORK/mihomo"
-# cmfa 构建标签:跳过「读 /data/system/packages.xml 拿应用列表」的 root 路径
-GO_TAGS="with_gvisor cmfa"
-VER="$(git describe --tags --always)"
-for pair in "amd64 x86_64-linux-android26-clang" "arm64 aarch64-linux-android26-clang"; do
-  set -- $pair
-  arch="$1"; cc="$2"
-  echo "   -> $arch"
+go mod verify
+for arch in amd64 arm64; do
+  case "$arch" in amd64) cc=x86_64-linux-android26-clang ;; arm64) cc=aarch64-linux-android26-clang ;; esac
   CGO_ENABLED=1 GOOS=android GOARCH="$arch" CC="$BIN/$cc" \
-    go build -tags "$GO_TAGS" -trimpath \
-    -ldflags "-s -w -X github.com/metacubex/mihomo/constant.Version=$VER" \
+    go build -mod=readonly -tags 'with_gvisor cmfa' -trimpath \
+    -ldflags "-s -w -X github.com/metacubex/mihomo/constant.Version=$MIHOMO_COMMIT" \
     -o "$OUT/mihomo-$arch" .
 done
-
-echo "==> otter JNI 库"
-if [ ! -d "$WORK/otter/.git" ]; then
-  git clone --depth 1 "$OTTER_REPO" "$WORK/otter"
-fi
-# 手写 CC/AR/LINKER 会被 cc-rs 的 NDK 自动探测覆盖(它会自己拼 "<triple>-clang" 去 PATH 里找),
-# 在 CI(Linux)上表现为 ring 构建 127;统一交给 cargo-ndk,它会正确设置工具链并按 abi 拷 .so。
-if ! command -v cargo-ndk >/dev/null 2>&1; then
-  echo "安装 cargo-ndk…"
-  cargo install cargo-ndk --locked
-fi
-export ANDROID_NDK_HOME="$ANDROID_NDK_HOME"
-# 必须在 crate 目录里跑:cargo-ndk 内部用 cwd 解析 workspace,只给 --manifest-path 会报
-# "could not find Cargo.toml in <上一个 cd 的目录>"
 cd "$WORK/otter/android/otter-android"
-cargo ndk -t x86_64 -t arm64-v8a -o "$OUT/otter" build --release \
-  || { echo "cargo ndk 失败"; find "$OUT" -maxdepth 3 | head -40; exit 1; }
-echo "cargo-ndk 输出:"
-find "$OUT/otter" -maxdepth 2 -type f | head -20
-test -f "$OUT/otter/arm64-v8a/libotter_android.so" || {
-  echo "缺少 arm64-v8a/libotter_android.so"; find "$OUT" -maxdepth 3 | head -40; exit 1; }
-
-echo "==> 完成"
-ls -la "$OUT" "$OUT/otter/x86_64" "$OUT/otter/arm64-v8a"
+cargo ndk -t x86_64 -t arm64-v8a -o "$OUT/otter" build --release --locked
+for abi in x86_64 arm64-v8a; do
+  [[ -s "$OUT/otter/$abi/libotter_android.so" ]] || { echo "Missing JNI library for $abi." >&2; exit 1; }
+done
+printf 'Android cores built from reviewed commits; binaries were not executed.\n'

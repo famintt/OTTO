@@ -1,0 +1,103 @@
+# 发布候选包与验收
+
+OTTO 1.6.0 在 `OTTO_v1.5.0`（`6ce9ddc9db132a4986dd4bf94266375f7db90a5d`）及 2026-12-04 审计改进基础上，增加 Windows Portable、更新安装默认目录、修复 URI 订阅和离线节点选择。工程检查、实际安装验收和 GitHub 发布分别记录；清单缺失的上游信任、签名及许可证证据仍保留为待补项。
+
+## 日常检查
+
+PR / main push 运行 `.github/workflows/quality.yml`：冻结前端依赖、TypeScript、前端回归、前端生产构建、三平台合并后的生产 CSP、发布失败路径、Linux bash / shellcheck，以及实际生产源码的纯 Rust 测试和 clippy 正确性检查。`core-tests` 直接引入生产模块，避开 Tauri 的外部资源构建步骤；它不启动 mihomo/Otter，也不修改系统代理。Windows 还编译实际系统代理适配器，其测试使用内存后端。
+
+```sh
+npx --yes pnpm@9.15.9 install --frozen-lockfile
+npx --yes pnpm@9.15.9 exec tsc --noEmit
+npx --yes pnpm@9.15.9 test
+npx --yes pnpm@9.15.9 build
+cargo +1.100.1 test --manifest-path core-tests/Cargo.toml --locked
+cargo +1.100.1 clippy --manifest-path core-tests/Cargo.toml --locked --all-targets -- -D clippy::correctness -D clippy::suspicious
+cargo +1.100.1 test --manifest-path scripts/android/Cargo.toml --locked --target-dir src-tauri/target/android-contracts
+python scripts/release_tools.py config
+python -m unittest discover -s scripts -p test_release_tools.py -v
+```
+
+Rust 格式检查只覆盖独立测试入口，避免为已有文件引入大面积格式改动；clippy 的 correctness / suspicious 组必须通过，已有风格建议不冒充零警告。Android 的 JVM 动态契约、实际 Android API 编译和 JNI 描述符检查见 [桥接回归说明](../scripts/android/CONTRACT_TESTS.md)。这些都不能替代真机网络与权限验收。
+
+Linux 编译和依赖安装必须在原生 `~/work`，不能在 WSL `/mnt/c`、`/mnt/d`。轻量只读的 bash/shellcheck/Python 检查可读 Windows 源文件。完整 Tauri 构建继续要求真实核心资源，不能用空文件或假二进制绕过。
+
+## 先准备可信输入
+
+`.github/upstream-lock.json` 是提交审查的信任清单。Windows 和 macOS 资产必须填写独立审阅的 SHA256 与可追溯 provenance；Android 的两个源码仓库必须填写不可变的完整提交与审阅依据。版本名、分支名、下载后自算的哈希都不能单独建立下载信任。当前 `null` 表示证据未取得，预期结果就是失败。
+
+`release_tools.py fetch <asset>` 在网络前检查信任与目标路径，在重定向请求发出前检查目标主机，只有可信直链和发行附件 CDN 可以访问。下载大小受限，SHA256 验证先于解压、签名和打包；ZIP 仅流式读取唯一目标成员，不按归档路径解压。失败保留旧核心，脚本不执行下载的核心。旧 `unzip_core.py` 入口也统一走此校验。
+
+```sh
+python scripts/release_tools.py asset mihomo-windows
+python scripts/release_tools.py asset otter-windows
+python scripts/release_tools.py sources
+```
+
+禁止填写虚构或占位哈希，不得把同一次下载的输出哈希直接回填为信任依据。可信输入的审阅人员、日期、独立来源或签名证明应写入 provenance，并连同版本变动一起复核。这里没有取得这些外部证明，因此没有冒充完成上游核验。
+
+项目及实际分发的第三方许可、版权/NOTICE、对应源码交付记录见 [材料清单](release-materials/README.md)。由真实权利人与维护者提供文本；这里不会代拟授权或猜测权利人。材料完整后填写 `.github/release-materials.json` 的 reviewed 状态和可追溯审查依据。候选包 gate 仍要求法律/源码资料完整。
+
+## 手工触发候选构建
+
+三个 release 工作流均仅 `workflow_dispatch`，先依赖质量检查，随后在带 `otto-release` 标签的受控 self-hosted runner 构建。需要分别准备 Windows X64、macOS ARM64/X64、Linux X64 环境。只允许可信分支/提交运行这些机器，不接入不受信任的 PR。当前没有配置这些 runner 的证据，因此不能声称在线工作流已跑通。
+
+工作流权限为 `contents: read`，不自动发布、不上传 Actions 附件、不强推日志分支。保留的 checkout action 固定到已通过普通 git 解析的提交，在 checkout 前强制检查 git >= 2.18，并显式 checkout github.sha，阻止缺少 git 或未指定 ref 时的 API 回退，关闭凭据持久化；不使用 gh、GitHub REST/GraphQL、缓存或 Release SDK。候选产物保留在该受控机器的 `release-candidate/` 目录，由维护者在审查后通过浏览器发布。
+
+| 平台 | 构建范围 | 候选目录 | 限制 |
+| --- | --- | --- | --- |
+| Windows | mihomo + otter-client，冻结依赖与 Cargo lock，NSIS + Portable ZIP | `release-candidate/windows/` / `release-candidate/windows-portable/` | 安装/升级/卸载、便携数据隔离、实际资源及 WebView2 命令行/9412 验收 |
+| macOS | arm64/x64 的可信 mihomo，校验后 ad-hoc codesign，再生成 app/DMG | `release-candidate/macos-<target>/` | 当前没有 Otter 资源；没有 Apple 公证；须在对应架构检查资源和授权 |
+| Android | 固定提交构建 mihomo + Otter JNI，ARM64 APK，固定证书签名 | `release-candidate/android/` | 真机、实际流量、VPN 权限与同证书覆盖升级仍须验收 |
+
+`assemble` 再次检查生产配置、信任清单及法律/源码材料，要求唯一非空产物；已有候选目录会拒绝覆盖。目录包含包、legal/、两份清单、发布说明、候选记录和 SHA256SUMS。输出哈希用于校验最终分发完整性，不能取代上游下载信任。候选记录标为 `candidate-not-published`，不要将它改称已发布。
+
+## Windows 1.6.0 本地构建与 Portable
+
+准备好真实 `core/mihomo.exe`、`core/otter-client.exe` 和法律/源码记录后，在 Windows x64 + MSVC + WebView2 上执行：
+
+```sh
+npx --yes pnpm@9.15.9 install --frozen-lockfile
+npx --yes pnpm@9.15.9 tauri build --config src-tauri/tauri.windows.conf.json --bundles nsis -- --locked
+python scripts/build_windows_portable.py
+python -m unittest discover -s scripts -p test_windows_portable.py -v
+```
+
+NSIS 全新安装的默认目录为 `D:\Program Files\OTTO`。保留显式 `/D=` 与历史注册表安装目录，缺少 D 盘时保留当前用户路径；历史用户通过相同 HKCU 安装身份升级。Portable 输出 `OTTO_1.6.0_x64-portable.zip` 及 SHA256 校验文件，必须由本次 release `OTTO.exe` 和两个真实核心组装，不能使用 debug EXE。
+
+Portable 带 `portable.flag`，数据写在 EXE 旁 `data/`，不依赖启动时的工作目录；`OTTO_DATA_DIR` 非空时优先。归档不包含本机订阅、运行配置或日志；升级 Portable 时保留已有 `data/`。打包脚本不会绕过上述受控 CI 的上游/法律门禁，其本地 candidate 元数据也不冒充已发布。Windows 本轮实际验证结果记录在 `docs/VALIDATION-1.6.0.md`。
+
+## Android 固定身份与工具链
+
+在受控环境配置以下秘密及单独审核的证书指纹，不能提交密钥/密码到仓库：
+
+| 项目 | 位置 |
+| --- | --- |
+| `OTTO_ANDROID_KEYSTORE_BASE64` | Secret：长期维护的既有发布 keystore |
+| `OTTO_ANDROID_STORE_PASSWORD` | Secret |
+| `OTTO_ANDROID_KEY_PASSWORD` | Secret |
+| `OTTO_ANDROID_KEY_ALIAS` | Secret：固定 alias |
+| `OTTO_ANDROID_CERT_SHA256` | Variable：与既有生产 APK 证书一致的完整 SHA256 |
+
+秘密仅注入身份预检和最终签名步骤，核心编译与依赖安装步骤不继承。签名脚本关闭命令回显，以私密临时目录解码密钥，密码通过 apksigner 的 env 参数传入，退出清理临时内容。先 zipalign，再签名与完整性验证，最后比对唯一 signer 的证书 SHA256；缺少秘密或身份不匹配就失败。不会生成临时密钥，也没有 debug-key 回退。
+
+证书期望值必须来自既有受认可版本/签名记录，不得从本次任意新密钥自动生成。若历史生产证书无法取回，则覆盖升级条件仍未满足，不能宣称兼容；必须单独解决迁移方案。验收至少包括旧生产 APK 安装后用此候选覆盖升级并保留数据。
+
+构建环境沿用原 1.5 工作流所列要求：JDK17、Go1.27、Rust 与 cargo-ndk、Android SDK `platforms;android-37.0` / `build-tools;37.0.0` / NDK `29.0.14206865`。这是待准备的 runner 要求，不是本机已安装、已完成整套交叉构建的证据；本次 Android API 编译验证的实际版本另见桥接回归说明。runner 须预先安装并审查工具，不在脚本中安装浮动 cargo-ndk。NDK 以 `ANDROID_NDK_HOME` 为准；兼容 `NDK_HOME`，两者不一致立即失败。工作流设置两个名字为同一路径，脚本另外核验 `source.properties` 版本及 LLVM 工具目录。源码先验证锁定提交，再 clone/fetch/checkout，Go 使用 `-mod=readonly` 和 `go mod verify`，Rust 使用 `--locked`。
+
+Android 当前明确拒绝多个 Otter 节点，待原生多句柄及两个独立出口验收完成；不能将多个本地名字当作多个独立连接。钥匙图标或 VpnService 存在不证明实际流量经代理。
+
+## 最终发布条件
+
+每个目标平台的 `platform_evidence` 初始为 pending。维护者须检查实际安装包内的法律资料/核心/JNI 资源、签名与应用运行行为，保存可复现的安装/升级/卸载及相应设备证据，再记录为 passed。macOS 另外检查 `Contents/Resources/legal` 与目标架构；Android 检查 APK assets/JNI、权限拒绝、撤销、反复切换、断网、后台恢复以及真实流量。Windows 检查生产 WebView2 无远程调试端口和关闭安全保护的参数，以及代理接管/恢复不会覆盖用户后续更改。
+
+```sh
+# 构建前只允许通过法律/源码候选 gate，平台证据可在候选上取得：
+python scripts/release_tools.py materials windows --candidate
+# 在实际包验收并补齐记录后，发布前必须通过完整 gate：
+python scripts/release_tools.py materials windows
+python scripts/release_tools.py materials macos
+python scripts/release_tools.py materials android
+```
+
+`--candidate` 只跳过最终平台证据，解决必须先有包才能测试的问题；不会跳过法律/源码材料，也不授权发布。没有实际核心、签名秘密、对应平台或合法资料时应保持阻断并写明原因。当前交付是可审查的工程实现及离线回归，未产生已验收的三端发行包。

@@ -1,0 +1,12 @@
+OTTO project source record
+Recorded: 2026-12-04
+
+Repository: https://github.com/famintt/OTTO.git
+Local base commit: 6ce9ddc9db132a4986dd4bf94266375f7db90a5d
+Target work in progress: OTTO 1.6.0 local candidate
+
+The working tree contains uncommitted implementation and audit changes. The base commit is not a complete source snapshot for the resulting candidate. A final exact project commit, clean source archive and source-to-package manifest must be recorded after integration; no final project source archive is claimed by this record.
+
+No root project LICENSE was available during this investigation. PROJECT-LICENSE.txt has intentionally not been fabricated. The maintainer must supply the project's actual licensing grant and review its compatibility with the delivered components before a release is approved.
+
+Third-party pinned source archives and their provenance are recorded in MIHOMO-SOURCE.txt, OTTER-SOURCE.txt and UPSTREAM-EVIDENCE.json. These materials do not substitute for the final OTTO project source delivery.

@@ -14,10 +14,7 @@
         "transparent": false,
         "visible": true
       }
-    ],
-    "security": {
-      "csp": null
-    }
+    ]
   },
   "bundle": {
     "targets": [

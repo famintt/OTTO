@@ -130,6 +130,10 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
 .row .name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row .meta { font-size: 11.5px; color: var(--text-dim); }
 .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+.proxy-node { width: 100%; text-align: left; }
+.proxy-node .name, .proxy-node .meta { display: block; }
+.proxy-node:disabled { cursor: default; }
+.proxy-node:disabled:hover { background: transparent; }
 .delay { font-family: var(--mono); font-size: 11.5px; color: var(--text-2); min-width: 42px; text-align: right; }
 
 /* ---------- buttons ---------- */
@@ -143,6 +147,15 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
 
 .input { width: 100%; padding: 8px 11px; border-radius: var(--radius-sm); border: 1px solid var(--card-border); background: var(--bg); outline: none; }
 .input:focus { border-color: var(--accent); background: var(--card); }
+.input:disabled, .segmented button:disabled { opacity: .5; cursor: not-allowed; }
+.notice { padding: 10px 12px; margin: 8px 0; border: 1px solid var(--card-border); border-radius: var(--radius-sm); background: var(--bg); color: var(--text-2); overflow-wrap: anywhere; user-select: text; }
+.notice.error { color: var(--err); }
+.profile-row { flex-wrap: wrap; }
+.profile-row .grow { flex-basis: 240px; }
+@media (max-width: 720px) {
+  .settings-form .row { flex-wrap: wrap; }
+  .settings-form .row .input { max-width: 100%; }
+}
 
 .empty { padding: 40px 10px; text-align: center; color: var(--text-dim); font-size: 12.5px; }
 .mono { font-family: var(--mono); font-size: 12px; }

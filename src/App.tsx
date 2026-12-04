@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { api, fmtDuration, type CoreStatus, type Mode } from "./ipc";
+import { useEffect, useRef, useState } from "react";
+import { api, on, fmtDuration, type CoreStatus, type Mode, type Settings as AppSettings } from "./ipc";
 import { Icons } from "./components/ui";
 import Home from "./pages/Home";
 import Proxies from "./pages/Proxies";
@@ -8,6 +8,7 @@ import Connections from "./pages/Connections";
 import Rules from "./pages/Rules";
 import Logs from "./pages/Logs";
 import Settings from "./pages/Settings";
+import { redactSensitiveUrls } from "./privacy";
 
 type Page = "home" | "proxies" | "profiles" | "connections" | "rules" | "logs" | "settings";
 
@@ -26,6 +27,14 @@ export default function App() {
   const [status, setStatus] = useState<CoreStatus | null>(null);
   const [mode, setMode] = useState<Mode>("rule");
   const [busy, setBusy] = useState(false);
+  const [modeBusy, setModeBusy] = useState(false);
+  const modePending = useRef(false);
+  const settingsRevision = useRef(-1);
+  const applySettings = (saved: AppSettings) => {
+    if (saved.revision < settingsRevision.current) return;
+    settingsRevision.current = saved.revision;
+    setMode(saved.mode);
+  };
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
@@ -40,8 +49,22 @@ export default function App() {
     };
     void tick();
     const t = window.setInterval(tick, 2000);
-    void api.settingsGet().then((s) => setMode(s.mode)).catch(() => {});
+    void api.settingsGet().then((saved) => { if (alive) applySettings(saved); }).catch((e) => { if (alive) setErr("设置读取失败：" + redactSensitiveUrls(String(e))); });
     return () => { alive = false; window.clearInterval(t); };
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    const stops: (() => void)[] = [];
+    const subscribe = async <T,>(event: string, apply: (value: T) => void) => {
+      try {
+        const stop = await on<T>(event, (value) => { if (alive) apply(value); });
+        if (!alive) stop?.(); else if (stop) stops.push(stop);
+      } catch (e) { if (alive) setErr("状态订阅失败：" + redactSensitiveUrls(String(e))); }
+    };
+    void subscribe<CoreStatus>("core://status", setStatus);
+    void subscribe<AppSettings>("core://settings", applySettings);
+    return () => { alive = false; stops.forEach((stop) => stop()); };
   }, []);
 
   const running = status?.running ?? false;
@@ -49,13 +72,20 @@ export default function App() {
   const toggleCore = async () => {
     setBusy(true); setErr(null);
     try { setStatus(running ? await api.coreStop() : await api.coreStart()); }
-    catch (e) { setErr(String(e)); }
+    catch (e) { setErr(redactSensitiveUrls(String(e))); }
     finally { setBusy(false); }
   };
 
   const changeMode = async (m: Mode) => {
-    setMode(m);
-    try { const s = await api.settingsGet(); await api.settingsSet({ ...s, mode: m }); } catch { /* ignore */ }
+    if (modePending.current || busy || m === mode) return;
+    modePending.current = true;
+    setModeBusy(true); setErr(null);
+    try {
+      const current = await api.settingsGet();
+      const saved = await api.settingsSet({ ...current, mode: m });
+      applySettings(saved);
+    } catch (e) { setErr("出站模式保存失败：" + redactSensitiveUrls(String(e))); }
+    finally { modePending.current = false; setModeBusy(false); }
   };
 
   const cur = NAV.find((n) => n.key === page)!;
@@ -81,14 +111,14 @@ export default function App() {
             {running ? `运行中 · ${fmtDuration(status?.uptime_secs ?? 0)}${status?.version ? " · " + status.version : ""}` : "内核未运行"}
           </span>
           <span className="spacer" />
-          {err ? <span className="hint" style={{ color: "var(--err)", maxWidth: 380, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{err}</span> : null}
-          <button className={"btn " + (running ? "" : "primary")} onClick={toggleCore} disabled={busy}>
+          <button className={"btn " + (running ? "" : "primary")} onClick={toggleCore} disabled={busy || modeBusy}>
             {busy ? "处理中…" : running ? "停止内核" : "启动内核"}
           </button>
         </header>
 
         <div className="content">
-          {page === "home" && <Home status={status} mode={mode} onMode={changeMode} />}
+          {err || status?.error ? <div className="notice error" role="alert">{redactSensitiveUrls(err ?? status?.error ?? "")}</div> : null}
+          {page === "home" && <Home status={status} mode={mode} onMode={changeMode} busy={busy || modeBusy} />}
           {page === "proxies" && <Proxies />}
           {page === "profiles" && <Profiles />}
           {page === "connections" && <Connections />}

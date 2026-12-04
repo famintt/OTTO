@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "OTTO",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "identifier": "com.famintt.otto",
   "mainBinaryName": "OTTO",
   "build": {
@@ -22,15 +22,18 @@
         "center": true,
         "decorations": true,
         "transparent": false,
-        "visible": true,
-        "additionalBrowserArgs": "--remote-debugging-port=9412 --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"
+        "visible": true
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'none'",
+      "devCsp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://127.0.0.1:5183 ws://127.0.0.1:5183"
     }
   },
   "bundle": {
+    "resources": {
+      "../docs/release-materials/": "legal/"
+    },
     "active": true,
     "targets": [
       "nsis"
@@ -51,7 +54,7 @@
       "minSdkVersion": 26
     },
     "shortDescription": "OTTO — mihomo 内核代理客户端",
-    "longDescription": "基于 mihomo 内核的 Windows 代理客户端,支持 tuic / snell / anytls / vless 与 otter(经官方 otter-client 二级内核桥接),内置系统代理、TUN、订阅导入与节点延迟测试。",
+    "longDescription": "基于 mihomo 内核的代理客户端，通过 Clash YAML 支持内核全部出站协议，包括 Shadowsocks、VMess、VLESS、Trojan、Hysteria2、TUIC、Snell、AnyTLS、WireGuard、SOCKS 和 HTTP；Windows 另支持 Otter 二级内核桥接，提供安装版和 Portable 便携版。",
     "publisher": "famintt",
     "copyright": "© 2025 famintt"
   }

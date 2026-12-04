@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "project": {
+    "status": "pending-maintainer-review",
+    "review_evidence": null,
+    "license_file": "docs/release-materials/PROJECT-LICENSE.txt",
+    "source_record": "docs/release-materials/PROJECT-SOURCE.txt",
+    "known_gaps": "docs/release-materials/REVIEW-GAPS.md"
+  },
+  "mihomo": {
+    "version": "v1.19.34",
+    "status": "pending-maintainer-review",
+    "review_evidence": null,
+    "license_file": "docs/release-materials/MIHOMO-LICENSE.txt",
+    "source_record": "docs/release-materials/MIHOMO-SOURCE.txt",
+    "source_archive": "docs/release-materials/MIHOMO-SOURCE-v1.19.34.zip",
+    "provenance_record": "docs/release-materials/UPSTREAM-EVIDENCE.json",
+    "known_gaps": "docs/release-materials/REVIEW-GAPS.md"
+  },
+  "otter": {
+    "version": "v0.2.6",
+    "status": "pending-maintainer-review",
+    "review_evidence": null,
+    "license_file": "docs/release-materials/OTTER-LICENSE.txt",
+    "source_record": "docs/release-materials/OTTER-SOURCE.txt",
+    "source_archive": "docs/release-materials/OTTER-SOURCE-v0.2.6.zip",
+    "provenance_record": "docs/release-materials/UPSTREAM-EVIDENCE.json",
+    "known_gaps": "docs/release-materials/REVIEW-GAPS.md"
+  },
+  "platform_evidence": {
+    "windows": {
+      "status": "pending",
+      "record": null
+    },
+    "macos": {
+      "status": "pending",
+      "record": null
+    },
+    "android": {
+      "status": "pending",
+      "record": null
+    }
+  }
+}

@@ -1,0 +1,31 @@
+Mihomo upstream source and Windows binary record
+Recorded: 2026-12-04
+
+Upstream repository: https://github.com/MetaCubeX/mihomo.git
+Tag: v1.19.34
+Exact commit: 0455d0d28c4526937380505153e65a843d8612e8
+Identity evidence: git ls-remote refs/tags/v1.19.34 and an unchanged shallow checkout at that exact commit. No GitHub API was used.
+
+Delivered archive: MIHOMO-SOURCE-v1.19.34.zip
+Archive creation: git archive --format=zip --prefix=mihomo-v1.19.34/ 0455d0d28c4526937380505153e65a843d8612e8
+Archive SHA-256: 61435072ac7b91eb466c37343845ee58a8cab28f245076a750e5f6b12dc8decd
+Archive size: 1770592 bytes
+This digest is local integrity evidence, not an independent publisher signature. The archive contains the tracked tag source, build workflow, Makefile, go.mod, go.sum and original tracked notices. Go dependency source archives are not included.
+
+License delivery: MIHOMO-LICENSE.txt is the complete upstream GPL version 3 text. MIHOMO-KCPTUN-LICENSE.txt and MIHOMO-FAKETCP-NOTICE.txt preserve the additional notices found in the pinned source. A complete dependency notice/source assessment remains outstanding.
+
+Windows asset: https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-windows-amd64-compatible-v1.19.34.zip
+Expected archive SHA-256: cd6738d4648cc1a5f48049a1343b697ab510889d648f045c5c780fc1ab443a79
+Expected digest source: publisher-named asset entry at https://github.com/MetaCubeX/mihomo/releases/expanded_assets/v1.19.34, read independently before the archive download.
+Verification: scripts/release_tools.py fetch mihomo-windows completed successfully; the archive digest was checked before extraction, and core/mihomo.exe was replaced.
+Extracted core/mihomo.exe SHA-256: 5a0231811a80b27477ebdee15684b41946d01afbd2114534e9a4b256125ca147
+Extracted size: 61192704 bytes
+Embedded build information: go1.26.11; tags=with_gvisor; trimpath=true; CGO_ENABLED=0; GOOS=windows; GOARCH=amd64; GOAMD64=v1; vcs.revision=0455d0d28c4526937380505153e65a843d8612e8; vcs.time=2026-11-11T05:53:39Z; vcs.modified=true.
+
+Source-to-binary limit: upstream .github/workflows/build.yml updates component/ca/ca-certificates.crt before compiling, and the published executable records vcs.modified=true. This delivery does not establish a byte-reproducible build or claim the tag archive alone is complete corresponding source for the published executable. The exact build-time CA change, dependency source delivery, and any further build modifications require review.
+
+Build reference: upstream Makefile target windows-amd64-compatible uses GOOS=windows GOARCH=amd64 GOAMD64=v1, CGO_ENABLED=0 and go build -tags with_gvisor -trimpath with version/time ldflags. The upstream release workflow selects MetaCubeX Go 1.26 and carries further setup steps; this audit did not rebuild the core.
+
+Prior local executable: release-candidate/original-cores/mihomo-amd64-v3-v1.19.34.exe retains the original GOAMD64=v3 binary, SHA-256 3252ed9449c0e904fd07452b18366b90da77e14a5696e567de11d7839d6cf4b6, 61136384 bytes. It is not the selected compatible release artifact.
+
+macOS asset digests are recorded in UPSTREAM-EVIDENCE.json; those assets were not downloaded, executed or platform-tested here. Android source builds, installation and device validation were not performed. Maintainer license/source-delivery and platform review remain incomplete.

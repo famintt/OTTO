@@ -1,0 +1,29 @@
+Otter upstream source and Windows binary record
+Recorded: 2026-12-04
+
+Release repository: https://github.com/virgo699/otter-proxy.git
+Release tag: v0.2.6
+Annotated tag object: 95ea947deb6fbcb0159507e809bcba02e163dff7
+Peeled commit: 5065bf35a2114e56ad6f795901552aad77a40689
+Approved build-source repository: https://github.com/famintt/otter-proxy.git
+Identity evidence: git ls-remote on 2026-12-04 found famintt/otter-proxy HEAD equals the peeled virgo699 release commit. The release tag was cloned and its checkout was unchanged. No GitHub API was used.
+
+Delivered archive: OTTER-SOURCE-v0.2.6.zip
+Archive creation: git archive --format=zip --prefix=otter-proxy-v0.2.6/ 5065bf35a2114e56ad6f795901552aad77a40689
+Archive SHA-256: 1d906ad6c13ba7d4687ccf5a3f0982b98695274bf67dd3fdabc91d3d2639b242
+Archive size: 540499 bytes
+This digest is local integrity evidence, not an independent publisher signature. The archive includes the tracked source, Cargo.lock, Cargo.toml, release workflow, scripts, Android source and vendor/quinn-proto patch. Registry dependency source archives are not included.
+
+Build reference: Cargo.toml declares package version 0.2.6, edition 2021, rust-version 1.87 and release thin LTO, codegen-units=1, panic=abort. Upstream Windows workflow uses the stable Rust toolchain and cargo build --release --locked --target x86_64-pc-windows-msvc --bins. The workflow does not pin the exact stable compiler version. This audit did not rebuild Otter.
+
+Windows asset: https://github.com/virgo699/otter-proxy/releases/download/v0.2.6/otter-proxy-windows-x86_64.zip
+Expected archive SHA-256: 888d8dd7bd2d36bbdaf3f8f474cc20d6ffeded2f34f3b5d7e4df4e86074dc47c
+Expected digest source: publisher-named asset entry at https://github.com/virgo699/otter-proxy/releases/expanded_assets/v0.2.6, read independently before the archive download.
+Verification: scripts/release_tools.py fetch otter-windows completed successfully, checking the archive digest before extracting its one otter-client.exe member.
+Extracted core/otter-client.exe SHA-256: fd2a0cc468440f97ee29a81bfaf6688412dae98bf00294a91d870f5074c60f82
+Extracted size: 3998208 bytes
+The verified release binary is byte-identical to the previous local core. An original copy is retained at release-candidate/original-cores/otter-client-v0.2.6.exe. Previous --version output: otter-client 0.2.6.
+
+License evidence and gap: root Cargo.toml and android/otter-android/Cargo.toml declare license = MIT. No project-level LICENSE, COPYING or NOTICE file exists in the exact pinned tree. A raw project LICENSE request also returned 404. OTTER-LICENSE.txt has intentionally not been fabricated. The two actual vendor/quinn-proto licenses are preserved as OTTER-QUINN-LICENSE-MIT.txt and OTTER-QUINN-LICENSE-APACHE.txt; they cover Quinn and are not an Otter project copyright grant. A complete project grant and dependency notice/source review must be supplied before release approval.
+
+Binary/source relationship: source identity is based on release tag/approved fork commit agreement and the official archive hash, not a byte-reproducible compilation proof. Android JNI sources are included in the archive, but Android binaries, installation and device validation were not performed. Maintainer license/source-delivery and platform review remain incomplete.

@@ -15,23 +15,25 @@ export function CardHead(props: { icon?: React.ReactNode; title: string; right?:
   );
 }
 
-export function Toggle(props: { on: boolean; onChange?: (v: boolean) => void; disabled?: boolean }) {
+export function Toggle(props: { on: boolean; onChange?: (v: boolean) => void; disabled?: boolean; label?: string }) {
   const disabled = props.disabled;
   return (
     <button
       type="button"
       aria-pressed={props.on}
+      aria-label={props.label}
+      disabled={disabled}
       className={"toggle" + (props.on ? " on" : "") + (disabled ? " disabled" : "")}
       onClick={() => { if (!disabled) props.onChange?.(!props.on); }}
     />
   );
 }
 
-export function Segmented<T extends string>(props: { value: T; options: { value: T; label: string }[]; onChange?: (v: T) => void }) {
+export function Segmented<T extends string>(props: { value: T; options: { value: T; label: string }[]; onChange?: (v: T) => void; disabled?: boolean }) {
   return (
     <div className="segmented">
       {props.options.map((o) => (
-        <button key={o.value} type="button" className={o.value === props.value ? "on" : ""} onClick={() => props.onChange?.(o.value)}>
+        <button key={o.value} type="button" disabled={props.disabled} className={o.value === props.value ? "on" : ""} onClick={() => props.onChange?.(o.value)}>
           {o.label}
         </button>
       ))}

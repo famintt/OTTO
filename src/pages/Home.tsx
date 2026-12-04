@@ -1,17 +1,31 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, fmtBytes, fmtDuration, type CoreStatus, type Mode, type Snapshot } from "../ipc";
+import { api, on, fmtBytes, fmtDuration, type CoreStatus, type Mode, type Snapshot, type Settings } from "../ipc";
 import { Card, CardHead, Icons, Ring, Segmented, Sparkline, StatCard, Toggle } from "../components/ui";
+import { redactSensitiveUrls } from "../privacy";
 
 const SAMPLES = 60;
 const EMPTY: Snapshot = { up_speed: 0, down_speed: 0, up_total: 0, down_total: 0, conn_count: 0, mem_bytes: 0, started_at: 0 };
 
-export default function Home(props: { status: CoreStatus | null; mode: Mode; onMode: (m: Mode) => void }) {
+export default function Home(props: { status: CoreStatus | null; mode: Mode; onMode: (m: Mode) => void; busy?: boolean }) {
+  const running = props.status?.running ?? false;
   const [snap, setSnap] = useState<Snapshot>(EMPTY);
   const [sysProxy, setSysProxy] = useState(false);
   const [tun, setTun] = useState(false);
   const [ups, setUps] = useState<number[]>([]);
   const [downs, setDowns] = useState<number[]>([]);
-  const [delay, setDelay] = useState<number | null>(null);
+  const [delay, setDelay] = useState<{ label: string; target?: string }>({ label: "未测试" });
+  const [testing, setTesting] = useState(false);
+  const [changing, setChanging] = useState(false);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const pending = useRef(false);
+  const delayRequest = useRef(0);
+  const settingsRevision = useRef(-1);
+  const applySettings = (saved: Settings) => {
+    if (saved.revision < settingsRevision.current) return;
+    settingsRevision.current = saved.revision;
+    setSysProxy(saved.sys_proxy); setTun(saved.tun); setSettingsLoaded(true);
+  };
   const [lanIp, setLanIp] = useState("—");
   const timer = useRef<number | null>(null);
 
@@ -32,9 +46,67 @@ export default function Home(props: { status: CoreStatus | null; mode: Mode; onM
   }, []);
 
   useEffect(() => {
-    void api.settingsGet().then((s) => { setSysProxy(s.sys_proxy); setTun(s.tun); }).catch(() => {});
-    void api.lanIp().then(setLanIp).catch(() => {});
+    let alive = true;
+    void api.settingsGet().then((s) => {
+      if (alive) applySettings(s);
+    }).catch((e) => { if (alive) setError("设置读取失败：" + redactSensitiveUrls(String(e))); });
+    return () => { alive = false; };
+  }, [running]);
+  useEffect(() => {
+    let alive = true;
+    let stop: (() => void) | null = null;
+    void on<Settings>("core://settings", (saved) => { if (alive) applySettings(saved); }).then((unlisten) => {
+      if (alive) stop = unlisten; else unlisten?.();
+    }).catch((e) => { if (alive) setError("设置状态订阅失败：" + redactSensitiveUrls(String(e))); });
+    return () => { alive = false; stop?.(); };
   }, []);
+  useEffect(() => { void api.lanIp().then(setLanIp).catch(() => {}); }, []);
+  useEffect(() => {
+    delayRequest.current++;
+    setDelay({ label: "未测试" }); setTesting(false);
+    return () => { delayRequest.current++; };
+  }, [running, props.mode]);
+
+  const change = async (kind: "sysproxy" | "tun", value: boolean) => {
+    if (pending.current) return;
+    pending.current = true;
+    setChanging(true); setError(null);
+    try {
+      if (kind === "sysproxy") {
+        await api.sysProxy(value);
+        setSysProxy(value);
+      } else {
+        const current = await api.settingsGet();
+        // settings_set owns the reload and returns the applied Settings revision.
+        const saved = await api.settingsSet({ ...current, tun: value });
+        applySettings(saved);
+      }
+    } catch (e) {
+      setError((kind === "tun" ? "TUN 设置失败：" : "系统代理操作失败：") + redactSensitiveUrls(String(e)));
+    } finally { pending.current = false; setChanging(false); }
+  };
+
+  const testDelay = async () => {
+    if (!running || testing) return;
+    const request = ++delayRequest.current;
+    setTesting(true); setDelay({ label: "检测中…" });
+    try {
+      if (props.mode === "direct") { setDelay({ label: "直连模式" }); return; }
+      const nodes = await api.proxies();
+      if (request !== delayRequest.current) return;
+      const target = nodes.find((n) => n.group === "节点选择" && n.selected) ?? nodes.find((n) => n.selected);
+      if (!target) { setDelay({ label: "无当前节点" }); return; }
+      const results = await api.proxyDelay(target.group);
+      if (request !== delayRequest.current) return;
+      const tested = results.find((n) => n.group === target.group && n.name === target.name);
+      setDelay({
+        label: !tested ? "当前节点无测试结果" : tested.delay == null ? "测试超时" : tested.delay + " ms",
+        target: target.group + " · " + target.name,
+      });
+    } catch (e) {
+      if (request === delayRequest.current) setDelay({ label: "检测失败", target: redactSensitiveUrls(String(e)) });
+    } finally { if (request === delayRequest.current) setTesting(false); }
+  };
 
   const up = fmtBytes(snap.up_speed, true);
   const down = fmtBytes(snap.down_speed, true);
@@ -43,12 +115,14 @@ export default function Home(props: { status: CoreStatus | null; mode: Mode; onM
   const total = snap.up_total + snap.down_total;
   const mem = fmtBytes(snap.mem_bytes);
   const trafficPercent = useMemo(() => (total > 0 ? Math.min(1, snap.down_total / total) : 0), [total, snap.down_total]);
-  const running = props.status?.running ?? false;
-  // 手机端没有「系统代理」概念,流量由 VPN 接管
+  const isAndroid = typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
   const isMobile = typeof navigator !== "undefined" && /Android|iPhone|iPad/i.test(navigator.userAgent);
+  const vpnActive = props.status?.vpn_active === true;
+  const controlsBusy = changing || props.busy === true;
 
   return (
     <div className="grid-home">
+      {error ? <div className="notice error span-12" role="alert">{error}</div> : null}
       <Card className="span-8 speed">
         <CardHead icon={Icons.speed} title="网络速度" right={<span className="hint">{running ? "实时 · 60s" : "内核未运行"}</span>} />
         <div className="speed-row">
@@ -63,40 +137,31 @@ export default function Home(props: { status: CoreStatus | null; mode: Mode; onM
           <div className="toggle-row">
             <div className="grow">
               <div className="card-title">系统代理</div>
-              <div className="hint">{isMobile ? "手机端由 VPN 接管" : sysProxy ? "已接管 Windows 代理" : "未接管"}</div>
+              <div className="hint">{isMobile ? "请查看下方 VPN 运行状态" : sysProxy ? "已启用系统代理" : "未接管"}</div>
             </div>
             <Toggle
+              label="系统代理"
               on={sysProxy}
-              disabled={!running || isMobile}
-              onChange={async (v) => {
-                setSysProxy(v);
-                try { await api.sysProxy(v); } catch { setSysProxy(!v); }
-              }}
+              disabled={controlsBusy || !settingsLoaded || isMobile || (!running && !sysProxy)}
+              onChange={(v) => void change("sysproxy", v)}
             />
           </div>
         </Card>
         <Card className="tight">
           <div className="toggle-row">
             <div className="grow">
-              <div className="card-title">虚拟网卡</div>
+              <div className="card-title">{isAndroid ? "VPN / 虚拟网卡" : "虚拟网卡"}</div>
               <div className="hint">
-                {tun ? (isMobile ? "VPN 已接管全部流量" : "TUN 已开启(需管理员)") : "TUN 关闭"}
+                {isAndroid
+                  ? vpnActive ? "VPN 服务已建立" : tun ? "VPN 未建立（设置已启用）" : "VPN 未建立"
+                  : isMobile ? "此平台的 VPN 支持尚未验证" : tun ? "TUN 设置已启用（需管理员）" : "TUN 设置已关闭"}
               </div>
             </div>
             <Toggle
+              label="TUN 设置"
               on={tun}
-              disabled={!running}
-              onChange={async (v) => {
-                setTun(v);
-                try {
-                  const s = await api.settingsGet();
-                  await api.settingsSet({ ...s, tun: v });
-                  // 改了 tun 必须重建配置并重启内核(Android 上还会顺带申请 tun fd)
-                  await api.coreRestart();
-                } catch {
-                  setTun(!v);
-                }
-              }}
+              disabled={controlsBusy || !settingsLoaded || !running || (isMobile && !isAndroid)}
+              onChange={(v) => void change("tun", v)}
             />
           </div>
         </Card>
@@ -107,6 +172,7 @@ export default function Home(props: { status: CoreStatus | null; mode: Mode; onM
         <Segmented<Mode>
           value={props.mode}
           onChange={props.onMode}
+          disabled={controlsBusy}
           options={[{ value: "rule", label: "规则" }, { value: "global", label: "全局" }, { value: "direct", label: "直连" }]}
         />
       </Card>
@@ -129,15 +195,15 @@ export default function Home(props: { status: CoreStatus | null; mode: Mode; onM
       <Card className="span-4 tight">
         <div className="stat-label"><span className="icon-badge">{Icons.pulse}</span>网络检测</div>
         <div style={{ display: "flex", alignItems: "baseline", gap: 8, marginTop: 4 }}>
-          <span className="stat-value sm">{delay == null ? "未测试" : delay + " ms"}</span>
+          <span className="stat-value sm">{running ? delay.label : "内核未运行"}</span>
           <span style={{ flex: 1 }} />
           <button
             className="btn ghost" style={{ padding: "2px 8px" }}
-            onClick={async () => {
-              try { const list = await api.proxyDelay(); setDelay(list.find((n) => n.selected)?.delay ?? null); } catch { setDelay(null); }
-            }}
-          >重新检测</button>
+            disabled={!running || testing || controlsBusy}
+            onClick={() => void testDelay()}
+          >{testing ? "检测中…" : "重新检测"}</button>
         </div>
+        {running && delay.target ? <div className="hint" style={{ overflowWrap: "anywhere" }}>{delay.target}</div> : null}
       </Card>
 
       <Card className="span-4 tight">

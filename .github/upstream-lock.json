@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "baseline": "OTTO_v1.5.0",
+  "assets": {
+    "mihomo-windows": {
+      "version": "v1.19.34",
+      "url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-windows-amd64-compatible-v1.19.34.zip",
+      "format": "zip",
+      "member": "*.exe",
+      "output": "core/mihomo.exe",
+      "sha256": "cd6738d4648cc1a5f48049a1343b697ab510889d648f045c5c780fc1ab443a79",
+      "provenance": "Publisher-named asset digest independently read from https://github.com/MetaCubeX/mihomo/releases/expanded_assets/v1.19.34 on 2026-12-04 before downloading the archive; see docs/release-materials/UPSTREAM-EVIDENCE.json. This is GitHub release metadata, not a publisher signature."
+    },
+    "otter-windows": {
+      "version": "v0.2.6",
+      "url": "https://github.com/virgo699/otter-proxy/releases/download/v0.2.6/otter-proxy-windows-x86_64.zip",
+      "format": "zip",
+      "member": "otter-client.exe",
+      "output": "core/otter-client.exe",
+      "sha256": "888d8dd7bd2d36bbdaf3f8f474cc20d6ffeded2f34f3b5d7e4df4e86074dc47c",
+      "provenance": "Publisher-named asset digest independently read from https://github.com/virgo699/otter-proxy/releases/expanded_assets/v0.2.6 on 2026-12-04 before downloading the archive; see docs/release-materials/UPSTREAM-EVIDENCE.json. This is GitHub release metadata, not a publisher signature."
+    },
+    "mihomo-macos-arm64": {
+      "version": "v1.19.34",
+      "url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-darwin-arm64-v1.19.34.gz",
+      "format": "gzip",
+      "output": "core/mihomo",
+      "sha256": "1a7a20eca63fbbaec90137717465bfde488d0db2a3a79b8fadebf9b2545b6e4c",
+      "provenance": "Publisher-named asset digest independently read from https://github.com/MetaCubeX/mihomo/releases/expanded_assets/v1.19.34 on 2026-12-04; see docs/release-materials/UPSTREAM-EVIDENCE.json. Asset not downloaded or platform-tested in this audit."
+    },
+    "mihomo-macos-x64": {
+      "version": "v1.19.34",
+      "url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/mihomo-darwin-amd64-v1.19.34.gz",
+      "format": "gzip",
+      "output": "core/mihomo",
+      "sha256": "089b033be801ff365b6558851115238b443b237433aa0841bc3fa41ad75a3927",
+      "provenance": "Publisher-named asset digest independently read from https://github.com/MetaCubeX/mihomo/releases/expanded_assets/v1.19.34 on 2026-12-04; see docs/release-materials/UPSTREAM-EVIDENCE.json. Asset not downloaded or platform-tested in this audit."
+    }
+  },
+  "sources": {
+    "mihomo": {
+      "url": "https://github.com/MetaCubeX/mihomo.git",
+      "ref": "v1.19.34",
+      "commit": "0455d0d28c4526937380505153e65a843d8612e8",
+      "provenance": "git ls-remote of MetaCubeX/mihomo refs/tags/v1.19.34 on 2026-12-04 equals the vcs.revision embedded in the local v1.19.34 core; see docs/release-materials/MIHOMO-SOURCE.txt."
+    },
+    "otter": {
+      "url": "https://github.com/famintt/otter-proxy.git",
+      "commit": "5065bf35a2114e56ad6f795901552aad77a40689",
+      "provenance": "git ls-remote on 2026-12-04: famintt/otter-proxy HEAD equals virgo699/otter-proxy peeled refs/tags/v0.2.6 commit 5065bf35a2114e56ad6f795901552aad77a40689; annotated tag object 95ea947deb6fbcb0159507e809bcba02e163dff7. See docs/release-materials/OTTER-SOURCE.txt."
+    }
+  },
+  "note": "Recorded digests come from named assets in official release HTML, independently of archive bytes. Source commits come from git refs and exact cloned checkouts. These facts do not complete license/source-delivery or platform review; .github/release-materials.json gates remain authoritative. Missing evidence remains null."
+}

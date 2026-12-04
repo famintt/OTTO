@@ -1,126 +1,70 @@
-name: Release (macOS dmg)
+name: macOS candidate build (mihomo only, manual)
 
 on:
   workflow_dispatch:
-  push:
-    tags: ["OTTO_v*", "v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  quality:
+    uses: ./.github/workflows/quality.yml
   macos:
-    runs-on: macos-latest
+    needs: quality
     strategy:
       fail-fast: false
       matrix:
         include:
           - triple: aarch64-apple-darwin
-            asset: mihomo-darwin-arm64-v1.19.34.gz
-            label: aarch64
+            labels: [self-hosted, macOS, ARM64, otto-release]
+            asset: mihomo-macos-arm64
           - triple: x86_64-apple-darwin
-            asset: mihomo-darwin-amd64-v1.19.34.gz
-            label: x64
+            labels: [self-hosted, macOS, X64, otto-release]
+            asset: mihomo-macos-x64
+    runs-on: ${{ matrix.labels }}
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
+      - name: Require git transport
+        run: >-
+          python3 -c "import re, subprocess, sys; v = subprocess.check_output(['git', '--version'], text=True); m = re.search(r'(\d+)\.(\d+)', v); print(v.strip()); sys.exit(0 if m and tuple(map(int, m.groups())) >= (2, 18) else 'git >= 2.18 required; REST fallback forbidden')"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          version: 9
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: pnpm
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.triple }}
-
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-          key: ${{ matrix.triple }}
-
-      # CI 直连 crates.io:本机 .cargo/config.toml 指向的 rsproxy 镜像在境外 runner 上会 502/504
-      - name: 去掉国内 cargo 镜像
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Production, license and independent upstream trust preflight
+        env:
+          CORE_ASSET: ${{ matrix.asset }}
         run: |
-          rm -f src-tauri/.cargo/config.toml
-          echo "CARGO_NET_RETRY=5" >> "$GITHUB_ENV"
-
-      - name: 准备 mihomo 内核(darwin)
+          python3 scripts/release_tools.py config
+          python3 scripts/release_tools.py materials macos --candidate
+          python3 scripts/release_tools.py asset "$CORE_ASSET"
+      - name: Fetch verified mihomo before any signing
+        env:
+          CORE_ASSET: ${{ matrix.asset }}
         run: |
-          set -euo pipefail
-          mkdir -p core
-          curl -fsSL -o /tmp/mihomo.gz "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.34/${{ matrix.asset }}"
-          gunzip -c /tmp/mihomo.gz > core/mihomo
-          chmod 755 core/mihomo
-          # Apple Silicon 上未签名的 Mach-O 会被直接 Killed: 9;Tauri 不会签 bundle.resources
+          python3 scripts/release_tools.py fetch "$CORE_ASSET"
           codesign --force --sign - core/mihomo
-          core/mihomo -v || true
-
-      - name: 安装依赖
-        run: pnpm install --frozen-lockfile
-
-      - name: 构建 app 与 dmg
+          codesign --verify --strict core/mihomo
+      - name: Build ad-hoc candidate (Otter is unsupported)
+        env:
+          TARGET: ${{ matrix.triple }}
         run: |
-          set -o pipefail
-          # 只让 tauri 产出 .app:它的 dmg 步骤会通过 AppleScript 指挥 Finder,在无图形会话的
-          # runner 上经常报 "Finder got an error: ... (-1743)",所以 dmg 自己用 hdiutil 打。
-          # 失败时把日志尾作为 ::error:: annotation 打出来——annotation 匿名可见,不需要登录读日志。
-          if ! pnpm tauri build --target ${{ matrix.triple }} --bundles app > build.log 2>&1; then
-            tail -60 build.log | sed 's/^/  /'
-            echo "构建失败,最后 25 行:"
-            tail -25 build.log | sed 's/%/%25/g' | sed 's/^/::error::/'
-            exit 1
-          fi
-          tail -25 build.log
-          APP_DIR="src-tauri/target/${{ matrix.triple }}/release/bundle/macos"
-          APP="$(ls -d "$APP_DIR"/*.app | head -1)"
-          echo "app: $APP"
-          test -d "$APP"
-          # 未签名 .app 在 Apple Silicon 上会被 Gatekeeper 直接拒绝,做一次 ad-hoc 签名
-          codesign --force --deep --sign - "$APP"
-          DMG_DIR="src-tauri/target/${{ matrix.triple }}/release/bundle/dmg"
-          mkdir -p "$DMG_DIR"
-          hdiutil create -volname OTTO -srcfolder "$APP" -ov -format UDZO \
-            "$DMG_DIR/OTTO_${{ matrix.label }}.dmg" -quiet
-          ls -la "$DMG_DIR"
-
-      - name: 收集产物
-        id: art
+          npx --yes pnpm@9.15.9 install --frozen-lockfile
+          npx --yes pnpm@9.15.9 tauri build --target "$TARGET" --bundles app -- --locked
+          apps=(src-tauri/target/"$TARGET"/release/bundle/macos/*.app)
+          [[ ${#apps[@]} == 1 && -d "${apps[0]}" ]] || { echo 'Expected exactly one app.' >&2; exit 1; }
+          codesign --verify --deep --strict "${apps[0]}"
+          mkdir -p "src-tauri/target/$TARGET/release/bundle/dmg"
+          hdiutil create -volname OTTO -srcfolder "${apps[0]}" -ov -format UDZO \
+            "src-tauri/target/$TARGET/release/bundle/dmg/OTTO_$TARGET.dmg" -quiet
+      - name: Assemble local candidate materials
+        env:
+          TARGET: ${{ matrix.triple }}
+        run: python3 scripts/release_tools.py assemble macos --target "$TARGET"
+      - name: Report required final verification
         run: |
-          set -euo pipefail
-          DMG=$(ls src-tauri/target/${{ matrix.triple }}/release/bundle/dmg/*.dmg | head -1)
-          TAG="${{ github.ref_name }}"
-          NEW="$(dirname "$DMG")/OTTO_${TAG#OTTO_}_${{ matrix.label }}.dmg"
-          cp "$DMG" "$NEW"
-          echo "dmg=$NEW" >> "$GITHUB_OUTPUT"
-          echo "name=$(basename "$NEW")" >> "$GITHUB_OUTPUT"
-          echo "sha=$(shasum -a 256 "$NEW" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-          echo "size=$(stat -f%z "$NEW")" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: otto-macos-${{ matrix.label }}
-          path: ${{ steps.art.outputs.dmg }}
-
-      - name: 发布到 Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          name: ${{ github.ref_name }}
-          tag_name: ${{ github.ref_name }}
-          make_latest: false
-          append_body: true
-          fail_on_unmatched_files: true
-          files: ${{ steps.art.outputs.dmg }}
-          body: |
-            ### macOS(${{ matrix.label }},未签名)
-
-            下载 `${{ steps.art.outputs.name }}`(${{ steps.art.outputs.size }} 字节,SHA256 `${{ steps.art.outputs.sha }}`)后:
-
-            1. 打开 dmg,把 OTTO 拖进「应用程序」;
-            2. 首次启动会被 Gatekeeper 拦住 → 「系统设置 → 隐私与安全性 → 仍要打开」;
-               或终端执行 `xattr -dr com.apple.quarantine /Applications/OTTO.app`;
-            3. 未做公证(无 Apple 开发者账号),系统代理/TUN 需要输入管理员密码。
+          echo 'Candidate stays on this self-hosted runner; it has ad-hoc signing and no notarization.'
+          echo 'Inspect Contents/Resources/legal and test install/upgrade on the target architecture; macOS has no Otter runtime.'
+          echo 'Record evidence and pass materials macos before any manual browser publication.'
