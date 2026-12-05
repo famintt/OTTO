@@ -1,6 +1,6 @@
 ; Vendored Tauri CLI 2.13.0 reinstall page (Apache-2.0 OR MIT).
 ; Original SHA-256 (CRLF, without BOM): d37f967e035c8721255f4a1003a980a594c0eb277867d68970cb86fc15a7a005
-; OTTO changes: execute a temporary legacy uninstaller and check its source directory.
+; OTTO changes: execute a temporary legacy uninstaller, check its source directory, and report silent /S /UPDATE exit code 1 failures explicitly.
 ; Custom page asking the user whether to reinstall or uninstall,
 ; only shown if a previous installation was detected.
 ;
@@ -236,6 +236,7 @@ Function PageLeaveReinstall
   reinst_uninstall:
     HideWindow
     ClearErrors
+    StrCpy $OttoPreviousUninstallSilent 0
 
     ${If} $WixUninstallKey != ""
       StrCpy $PreviousInstallDir $INSTDIR
@@ -265,13 +266,21 @@ Function PageLeaveReinstall
         Abort
       ${EndIf}
 
-      ; User cancelled NSIS uninstaller? return to select un/reinstall page
-      ${If} $UninstallExitCode = 1
+      ; User cancelled interactive (non-silent) NSIS uninstaller? return to select un/reinstall page.
+      ; When OttoRunPreviousUninstaller ran silently (/S /UPDATE), exit code 1 indicates a silent
+      ; abort/failure (e.g. stop-processes.ps1 elevation/lock failure), not a user cancellation.
+      ${If} $WixUninstallKey == ""
+      ${AndIf} $OttoPreviousUninstallSilent <> 1
+      ${AndIf} $UninstallExitCode = 1
         Abort
       ${EndIf}
 
-      ; Other errors? show generic error message and return to select un/reinstall page
-      MessageBox MB_ICONEXCLAMATION "$(unableToUninstall)"
+      StrCpy $R9 "REINSTALL-FAILED exit=$UninstallExitCode remaining-main=0 previous=[$PreviousInstallDir]"
+      ${If} ${FileExists} "$PreviousInstallDir\${MAINBINARYNAME}.exe"
+        StrCpy $R9 "REINSTALL-FAILED exit=$UninstallExitCode remaining-main=1 previous=[$PreviousInstallDir]"
+      ${EndIf}
+      Call OttoLogStage
+      MessageBox MB_ICONEXCLAMATION|MB_OK "无法卸载旧版 OTTO。请退出 OTTO 后重试；如果正在使用管理员模式或 TUN，请以管理员身份运行安装程序。$\r$\n$\r$\n详细记录：$TEMP\OTTO-install.log" /SD IDOK
       Abort
     ${EndIf}
 

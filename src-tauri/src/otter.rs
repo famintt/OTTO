@@ -82,7 +82,7 @@ fn last_line(text: &str) -> String {
 fn socks_alive(port: u16) -> bool {
     std::net::TcpStream::connect_timeout(
         &(std::net::Ipv4Addr::LOCALHOST, port).into(),
-        Duration::from_millis(200),
+        Duration::from_millis(50),
     )
     .is_ok()
 }
@@ -132,7 +132,33 @@ fn reap(o: &mut OtterRuntime) {
     }
 }
 
-/// 运行中的 otter 本地 SOCKS 出站(名称, 端口),供 mihomo 配置注入
+/// 规范化去重后的 Otter 链接列表（与 `start_all_inner` 保持完全一致）。
+pub(crate) fn normalized_links(links: &[String]) -> Vec<String> {
+    let mut want = Vec::new();
+    for link in links {
+        let link = link.trim();
+        if !link.is_empty() && !want.iter().any(|x| x == link) {
+            want.push(link.to_string());
+        }
+    }
+    want
+}
+
+/// 当前运行中的 Otter 实例是否完整、健康且与目标链接集合完全匹配，可在内核重载（如切换 TUN）时直接复用。
+pub fn can_reuse_live(state: &AppState, links: &[String]) -> bool {
+    let want = normalized_links(links);
+    if want.is_empty() {
+        return false;
+    }
+    let mut o = state.otter.lock().unwrap();
+    reap(&mut o);
+    o.error.is_none()
+        && o.links == want
+        && o.instances.len() == want.len()
+        && o.instances.iter().all(|it| it.port > 1)
+}
+
+/// 运行中的 otter 本地 SOCKS 出站(名称, 端口),供延迟测速与状态展示使用
 pub fn socks_list(state: &AppState) -> Vec<(String, u16)> {
     let mut o = state.otter.lock().unwrap();
     reap(&mut o);
@@ -144,6 +170,67 @@ pub fn socks_list(state: &AppState) -> Vec<(String, u16)> {
         .filter(|it| it.port != 0)
         .map(|it| (it.name.clone(), it.port))
         .collect()
+}
+
+/// 运行中的 otter 本地 SOCKS 出站(原始链接, 端口),按链接精确匹配避免重名或子集序号错位
+pub fn socks_by_link(state: &AppState) -> Vec<(String, u16)> {
+    let mut o = state.otter.lock().unwrap();
+    reap(&mut o);
+    if o.error.is_some() {
+        return Vec::new();
+    }
+    o.instances
+        .iter()
+        .filter(|it| it.port != 0)
+        .map(|it| (it.link.clone(), it.port))
+        .collect()
+}
+
+/// 运行中 Otter 实例的上游服务器主机列表(去重、保序),供桌面 TUN 旁路
+pub fn server_hosts(state: &AppState) -> Vec<String> {
+    let mut o = state.otter.lock().unwrap();
+    reap(&mut o);
+    if o.error.is_some() {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut hosts = Vec::new();
+    for inst in &o.instances {
+        if let Some(host) = inst.server_host.as_deref() {
+            if !host.is_empty() && seen.insert(host.to_string()) {
+                hosts.push(host.to_string());
+            }
+        }
+    }
+    hosts
+}
+
+fn process_names_for_exe(exe: Option<&Path>, windows: bool, android: bool) -> Vec<String> {
+    if android {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    let default_name = if windows { "otter-client.exe" } else { "otter-client" };
+    names.push(default_name.to_string());
+    if let Some(base) = exe.and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+        let base = base.trim();
+        let valid = !base.is_empty() && !base.contains(',') && !base.chars().any(char::is_control);
+        let duplicate = if windows {
+            names.iter().any(|existing| existing.eq_ignore_ascii_case(base))
+        } else {
+            names.iter().any(|existing| existing == base)
+        };
+        if valid && !duplicate {
+            names.push(base.to_string());
+        }
+    }
+    names
+}
+
+/// 桌面端 Otter 可执行文件名列表(含默认名及自定义 OTTO_OTTER_EXE 文件名),用于 PROCESS-NAME 直连规则
+pub fn process_names(state: &AppState) -> Vec<String> {
+    let exe = exe_path(state);
+    process_names_for_exe(exe.as_deref(), cfg!(windows), cfg!(target_os = "android"))
 }
 
 pub fn status_of(state: &AppState) -> OtterStatus {
@@ -246,6 +333,7 @@ impl PortAllocator {
 /// (127.0.0.1:38881)。多节点同时启动时只有第一个能绑上，其余立刻以 10048(地址已占用)退出，
 /// 界面表现为 “Otter N 启动后立即退出(退出码 1)”。OTTO 不使用 admin 接口，
 /// 因此这里关掉 admin，并写入本批独占端口兜底旧版本。
+#[cfg(any(not(target_os = "android"), test))]
 fn neutralize_admin(config: &Path, admin_port: u16) -> Result<(), String> {
     let text = std::fs::read_to_string(config).map_err(|e| format!("读取 otter 配置失败: {e}"))?;
     let mut out = String::with_capacity(text.len() + 32);
@@ -263,7 +351,215 @@ fn neutralize_admin(config: &Path, admin_port: u16) -> Result<(), String> {
     std::fs::write(config, out).map_err(|e| format!("写入 otter 配置失败: {e}"))
 }
 
-/// Android:走官方 `otter_android` JNI 库,进程内起本地 SOCKS(没有可执行文件)
+#[cfg(any(not(target_os = "android"), test))]
+fn parse_toml_string_literal(raw: &str) -> Option<String> {
+    let s = raw.trim_start();
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                '\\' => {
+                    let escaped = chars.next()?;
+                    match escaped {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        _ => return None,
+                    }
+                }
+                c if c.is_control() => return None,
+                c => out.push(c),
+            }
+        }
+        if !closed {
+            return None;
+        }
+        let trailing = chars.as_str().trim();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return None;
+        }
+        Some(out)
+    } else if let Some(rest) = s.strip_prefix('\'') {
+        let (value, trailing) = rest.split_once('\'')?;
+        if value.chars().any(char::is_control) {
+            return None;
+        }
+        let trailing = trailing.trim();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return None;
+        }
+        Some(value.to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(any(not(target_os = "android"), test))]
+fn parse_host_port(raw: &str) -> Option<String> {
+    let addr = raw.trim();
+    if addr.is_empty() || addr.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if let Some(inner) = addr.strip_prefix('[') {
+        let (host, rest) = inner.split_once(']')?;
+        let port_str = rest.strip_prefix(':')?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+            return None;
+        }
+        let ip: std::net::Ipv6Addr = host.parse().ok()?;
+        return Some(ip.to_string());
+    }
+    let (host, port_str) = addr.rsplit_once(':')?;
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+        return None;
+    }
+    if host.is_empty() || host.contains(':') {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return Some(ip.to_string());
+    }
+    if host.starts_with('.')
+        || host.ends_with('.')
+        || host.split('.').any(|label| label.is_empty())
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
+    {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+/// 从 `otter-client import` 生成的 `client-N.toml` 提取顶层 `server = "host:port"` 中的主机名/IP。
+#[cfg(any(not(target_os = "android"), test))]
+pub(crate) fn parse_server_host(toml: &str) -> Option<String> {
+    for line in toml.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            break;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "server" {
+            continue;
+        }
+        let raw = parse_toml_string_literal(value)?;
+        return parse_host_port(&raw);
+    }
+    None
+}
+
+#[cfg(any(not(target_os = "android"), test))]
+const MAX_CONCURRENT_OTTER_STARTS: usize = 16;
+
+#[cfg(any(not(target_os = "android"), test))]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(any(not(target_os = "android"), test))]
+fn exe_fingerprint(exe: &Path) -> String {
+    match std::fs::metadata(exe) {
+        Ok(meta) => {
+            let len = meta.len();
+            let (secs, nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            format!("{len}:{secs}:{nanos}")
+        }
+        Err(_) => "unknown".to_string(),
+    }
+}
+
+#[cfg(any(not(target_os = "android"), test))]
+fn config_cache_key(link: &str, socks: u16, admin: u16, exe_fp: &str) -> String {
+    format!("v1|{:016x}|{socks}|{admin}|{exe_fp}", fnv1a_64(link.as_bytes()))
+}
+
+#[cfg(any(not(target_os = "android"), test))]
+fn parse_cert_file(toml: &str) -> Option<String> {
+    for line in toml.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            break;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "cert_file" {
+            return parse_toml_string_literal(value);
+        }
+    }
+    None
+}
+
+/// 命中缓存且 client-N.toml + 对应证书文件仍完整时，跳过 `otter-client import` 子进程。
+#[cfg(any(not(target_os = "android"), test))]
+fn try_cached_config(
+    dir: &Path,
+    cfg_path: &Path,
+    meta_path: &Path,
+    expected_meta: &str,
+    socks: u16,
+) -> Option<Option<String>> {
+    let saved_meta = std::fs::read_to_string(meta_path).ok()?;
+    if saved_meta.trim() != expected_meta {
+        return None;
+    }
+    let toml = std::fs::read_to_string(cfg_path).ok()?;
+    let expected_socks = format!("socks_listen = \"127.0.0.1:{socks}\"");
+    if !toml.contains("enable_admin = false") || !toml.contains(&expected_socks) {
+        return None;
+    }
+    if let Some(cert_rel) = parse_cert_file(&toml) {
+        let cert_path = Path::new(&cert_rel);
+        let full = if cert_path.is_absolute() {
+            cert_path.to_path_buf()
+        } else {
+            dir.join(cert_path)
+        };
+        if !full.is_file() {
+            return None;
+        }
+    }
+    Some(parse_server_host(&toml))
+}
+
+#[cfg(not(target_os = "android"))]
+fn read_server_host(config: &Path) -> Option<String> {
+    std::fs::read_to_string(config)
+        .ok()
+        .and_then(|text| parse_server_host(&text))
+}
+
+/// Android:走官方 `otter_android` JNI 库,进程内起本地 SOCKS(支持多句柄并发节点)
 #[cfg(target_os = "android")]
 fn start_one(
     _app: &AppHandle,
@@ -273,9 +569,9 @@ fn start_one(
     link: &str,
     name: &str,
     _idx: usize,
-    _ports: &mut PortAllocator,
+    ports: &mut PortAllocator,
 ) -> Result<OtterInstance, String> {
-    let socks = crate::core::pick_port(BASE_SOCKS_PORT, 400);
+    let socks = ports.take(BASE_SOCKS_PORT, 400);
     let port = crate::vpn::with_android_class("com.famintt.otto.OttoOtter", |env, _, class| {
         let link = env.new_string(link).map_err(|e| format!("JNI 字符串失败: {e}"))?;
         env.call_static_method(
@@ -294,48 +590,60 @@ fn start_one(
         name: name.to_string(),
         link: link.to_string(),
         port,
+        server_host: None,
         pid: 0,
         child: None,
         started: Instant::now(),
     })
 }
 
-/// 一个链接 = import(写 client-N.toml,指定本地 SOCKS 端口) + run
+/// 一个链接 = (命中缓存跳过 import 或执行 import 写 client-N.toml) + run
 #[cfg(not(target_os = "android"))]
-fn start_one(
+fn start_one_planned(
     app: &AppHandle,
     state: &AppState,
     exe: &Path,
+    exe_fp: &str,
     dir: &Path,
     link: &str,
     name: &str,
     idx: usize,
-    ports: &mut PortAllocator,
+    socks: u16,
+    admin: u16,
 ) -> Result<OtterInstance, String> {
-    let socks = ports.take(BASE_SOCKS_PORT, 400);
-    let admin = ports.take(BASE_ADMIN_PORT, 400);
     let file = format!("client-{}.toml", idx + 1);
+    let cfg_path = dir.join(&file);
+    let meta_path = dir.join(format!("client-{}.meta", idx + 1));
+    let expected_meta = config_cache_key(link, socks, admin, exe_fp);
 
-    let out = cmd(exe)
-        .arg("import")
-        .arg(link)
-        .arg("-o")
-        .arg(&file)
-        .arg("--socks")
-        .arg(format!("127.0.0.1:{socks}"))
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("调用 otter-client import 失败: {e}"))?;
-    if !out.status.success() {
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        return Err(format!("{name} 链接解析失败:{}", last_line(&text)));
-    }
-    neutralize_admin(&dir.join(&file), admin)?;
+    let server_host = if let Some(cached_host) =
+        try_cached_config(dir, &cfg_path, &meta_path, &expected_meta, socks)
+    {
+        cached_host
+    } else {
+        let out = cmd(exe)
+            .arg("import")
+            .arg(link)
+            .arg("-o")
+            .arg(&file)
+            .arg("--socks")
+            .arg(format!("127.0.0.1:{socks}"))
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("调用 otter-client import 失败: {e}"))?;
+        if !out.status.success() {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return Err(format!("{name} 链接解析失败:{}", last_line(&text)));
+        }
+        neutralize_admin(&cfg_path, admin)?;
+        let _ = std::fs::write(&meta_path, &expected_meta);
+        read_server_host(&cfg_path)
+    };
 
     let mut child = cmd(exe)
         .arg("run")
@@ -380,13 +688,14 @@ fn start_one(
         if socks_alive(socks) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(25));
     }
 
     Ok(OtterInstance {
         name: name.to_string(),
         link: link.to_string(),
         port: socks,
+        server_host,
         pid,
         child: Some(child),
         started: Instant::now(),
@@ -406,7 +715,7 @@ fn rollback_start_child(
     if let Err(cleanup) = stop_child(&mut child) {
         let pid = child.id();
         state.otter.lock().unwrap().instances.push(OtterInstance {
-            name: name.into(), link: link.into(), port, pid,
+            name: name.into(), link: link.into(), port, server_host: None, pid,
             child: Some(child), started: Instant::now(),
         });
         format!("{error}；清理失败，已保留进程所有权: {cleanup}")
@@ -451,6 +760,14 @@ fn stop_inner(state: &AppState) -> Result<(), String> {
     #[cfg(target_os = "android")]
     android_stop()?;
     let mut o = state.otter.lock().unwrap();
+    // 两阶段停机：先并发发送 kill 信号给所有子进程，再逐一 wait，避免 16 个进程串行等待。
+    for it in &mut o.instances {
+        if let Some(child) = it.child.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
+            }
+        }
+    }
     let result = retain_failed_stops(&mut o.instances, |it| {
         if let Some(child) = it.child.as_mut() {
             stop_child(child).map_err(|error| format!("{} (pid={}) 清理失败: {error}", it.name, it.pid))?;
@@ -463,18 +780,27 @@ fn stop_inner(state: &AppState) -> Result<(), String> {
 
 /// 启动所有节点；任一失败则回收本轮全部实例，调用方不能注入残缺的出站列表。
 pub fn start_all(app: &AppHandle, state: &AppState, links: &[String]) -> Result<OtterStatus, String> {
-    start_all_inner(app, state, links, true)
+    start_all_inner(app, state, links, true, None)
 }
 
 /// core 持生命周期锁时使用；调用方释放锁后统一发布状态事件。
 pub fn start_all_silent(app: &AppHandle, state: &AppState, links: &[String]) -> Result<OtterStatus, String> {
-    start_all_inner(app, state, links, false)
+    start_all_inner(app, state, links, false, None)
 }
 
-fn validate_node_count(count: usize, android: bool) -> Result<(), String> {
-    if android && count > 1 {
-        return Err("Android 当前仅支持一个 Otter 节点；JNI 多句柄尚未完成双出口验证，请只选择一个节点".into());
-    }
+/// 独立测速进程使用临时目录写 client-N.toml，但允许复用主应用数据目录找到的 otter-client 可执行文件。
+#[cfg(not(target_os = "android"))]
+pub fn start_all_silent_with_exe(
+    app: &AppHandle,
+    state: &AppState,
+    links: &[String],
+    exe_override: Option<PathBuf>,
+) -> Result<OtterStatus, String> {
+    start_all_inner(app, state, links, false, exe_override)
+}
+
+/// 桌面端与 Android (`libotter_android.so` InstanceRegistry) 均原生支持多句柄并发 Otter 节点。
+fn validate_node_count(_count: usize, _android: bool) -> Result<(), String> {
     Ok(())
 }
 
@@ -483,15 +809,10 @@ fn start_all_inner(
     state: &AppState,
     links: &[String],
     emit_status: bool,
+    exe_override: Option<PathBuf>,
 ) -> Result<OtterStatus, String> {
     let _operation = OTTER_OPERATION.lock().unwrap_or_else(|e| e.into_inner());
-    let mut want: Vec<String> = Vec::new();
-    for link in links {
-        let link = link.trim();
-        if !link.is_empty() && !want.iter().any(|x| x == link) {
-            want.push(link.to_string());
-        }
-    }
+    let want = normalized_links(links);
     // 预检在任何 JNI start/stop 之前，不能启动第一个后再用第二个覆盖它。
     if let Err(error) = validate_node_count(want.len(), cfg!(target_os = "android")) {
         state.otter.lock().unwrap().error = Some(error.clone());
@@ -507,23 +828,93 @@ fn start_all_inner(
             return Ok(());
         }
         #[cfg(not(target_os = "android"))]
-        let exe = exe_path(state).ok_or_else(|| {
-            format!(
-                "未找到 {}。需要官方 Otter 客户端作为二级内核，请放入应用资源目录或 {}，或设置 OTTO_OTTER_EXE",
-                exe_name(), state.dir.join("otter").display()
-            )
-        })?;
+        let exe = exe_override
+            .filter(|p| p.is_file())
+            .or_else(|| exe_path(state))
+            .ok_or_else(|| {
+                format!(
+                    "未找到 {}。需要官方 Otter 客户端作为二级内核，请放入应用资源目录或 {}，或设置 OTTO_OTTER_EXE",
+                    exe_name(), state.dir.join("otter").display()
+                )
+            })?;
         #[cfg(target_os = "android")]
-        let exe = PathBuf::new();
+        let exe = {
+            let _ = exe_override;
+            PathBuf::new()
+        };
         let dir = state.dir.join("otter");
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
-        let mut ports = PortAllocator::new();
-        for (i, link) in want.iter().enumerate() {
-            let name = node_name(link, i);
-            let inst = start_one(app, state, &exe, &dir, link, &name, i, &mut ports)?;
-            let how = if inst.pid > 0 { format!("pid={}", inst.pid) } else { "JNI".to_string() };
-            state.push_log("info", format!("{name} 已启动({how})本地 SOCKS 127.0.0.1:{}", inst.port));
-            state.otter.lock().unwrap().instances.push(inst);
+        #[cfg(target_os = "android")]
+        {
+            let mut ports = PortAllocator::new();
+            for (i, link) in want.iter().enumerate() {
+                let name = node_name(link, i);
+                let inst = start_one(app, state, &exe, &dir, link, &name, i, &mut ports)?;
+                let how = if inst.pid > 0 { format!("pid={}", inst.pid) } else { "JNI".to_string() };
+                state.push_log("info", format!("{name} 已启动({how})本地 SOCKS 127.0.0.1:{}", inst.port));
+                state.otter.lock().unwrap().instances.push(inst);
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            let mut ports = PortAllocator::new();
+            let plans: Vec<(usize, String, String, u16, u16)> = want
+                .iter()
+                .enumerate()
+                .map(|(i, link)| {
+                    let name = node_name(link, i);
+                    let socks = ports.take(BASE_SOCKS_PORT, 400);
+                    let admin = ports.take(BASE_ADMIN_PORT, 400);
+                    (i, link.clone(), name, socks, admin)
+                })
+                .collect();
+            let exe_fp = exe_fingerprint(&exe);
+            let worker_count = plans.len().min(MAX_CONCURRENT_OTTER_STARTS).max(1);
+            let next_idx = AtomicUsize::new(0);
+            let abort = AtomicBool::new(false);
+            let started: Mutex<Vec<(usize, OtterInstance)>> = Mutex::new(Vec::with_capacity(plans.len()));
+            let first_err: Mutex<Option<String>> = Mutex::new(None);
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(|| loop {
+                        if abort.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let pos = next_idx.fetch_add(1, Ordering::AcqRel);
+                        let Some(&(idx, ref link, ref name, socks, admin)) = plans.get(pos) else {
+                            break;
+                        };
+                        match start_one_planned(
+                            app, state, &exe, &exe_fp, &dir, link, name, idx, socks, admin,
+                        ) {
+                            Ok(inst) => {
+                                started.lock().unwrap().push((idx, inst));
+                            }
+                            Err(err) => {
+                                abort.store(true, Ordering::Release);
+                                let mut slot = first_err.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            let mut started = started.into_inner().unwrap();
+            started.sort_by_key(|(idx, _)| *idx);
+            let mut instances = state.otter.lock().unwrap();
+            for (_, inst) in started {
+                let how = if inst.pid > 0 { format!("pid={}", inst.pid) } else { "JNI".to_string() };
+                state.push_log("info", format!("{} 已启动({how})本地 SOCKS 127.0.0.1:{}", inst.name, inst.port));
+                instances.instances.push(inst);
+            }
+            drop(instances);
+            if let Some(err) = first_err.into_inner().unwrap() {
+                return Err(err);
+            }
         }
         Ok(())
     })();
@@ -608,11 +999,11 @@ mod tests {
     }
 
     #[test]
-    fn android_rejects_multiple_nodes_before_start_but_desktop_keeps_support() {
+    fn android_and_desktop_allow_multiple_otter_nodes() {
         assert!(validate_node_count(0, true).is_ok());
         assert!(validate_node_count(1, true).is_ok());
-        assert!(validate_node_count(2, true).unwrap_err().contains("仅支持一个"));
-        assert!(validate_node_count(2, false).is_ok());
+        assert!(validate_node_count(16, true).is_ok());
+        assert!(validate_node_count(16, false).is_ok());
     }
 
     #[test]
@@ -639,12 +1030,18 @@ mod tests {
     fn android_bridge_rejects_replacement_and_requires_owned_bound_port() {
         let kotlin = include_str!("../../scripts/android/OttoOtter.kt");
         let start = kotlin.split("fun start(").nth(1).unwrap().split("fun stop(").next().unwrap();
-        assert!(start.contains("check(handle == 0L)"));
+        assert!(
+            start.contains("check(!handles.containsKey(socksPort))") || start.contains("check(handle == 0L)"),
+            "start() must reject replacing an active handle/port"
+        );
         assert!(!start.contains("        stop()"));
         assert!(start.contains("check(port == socksPort)"));
         assert!(!start.contains("else socksPort"));
         assert!(kotlin.contains("fun isActive(socksPort: Int): Boolean"));
-        assert!(kotlin.contains("OtterProxy.getPort(handle) == socksPort"));
+        assert!(
+            kotlin.contains("OtterProxy.getPort(h) == socksPort") || kotlin.contains("OtterProxy.getPort(handle) == socksPort"),
+            "isActive() must verify bound port via OtterProxy.getPort"
+        );
     }
 
     #[test]
@@ -674,6 +1071,109 @@ enable_admin = true
         assert!(again.contains("enable_admin = false"), "{again}");
         assert!(!again.contains("38881"), "{again}");
         assert!(again.contains("127.0.0.1:18301"), "{again}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parse_server_host_handles_ipv4_ipv6_domain_and_malformed_lines() {
+        assert_eq!(
+            parse_server_host(
+                r#"# comment
+server_name = "www.apple.com"
+server = "203.0.113.10:443" # inline comment
+socks_listen = "127.0.0.1:17800"
+"#
+            ),
+            Some("203.0.113.10".into())
+        );
+        assert_eq!(
+            parse_server_host("server = \"[2001:0db8::1]:8443\"\n"),
+            Some("2001:db8::1".into())
+        );
+        assert_eq!(
+            parse_server_host("server = 'Node.Example.COM:443' # literal\n"),
+            Some("node.example.com".into())
+        );
+        // Sub-table `server` must be ignored; only root-level `server` counts.
+        assert_eq!(
+            parse_server_host("[tls]\nserver = \"203.0.113.10:443\"\n"),
+            None
+        );
+        for malformed in [
+            "",
+            "server_name = \"www.apple.com:443\"",
+            "server = 12345",
+            "server = \"203.0.113.10\"",
+            "server = \"203.0.113.10:0\"",
+            "server = \"203.0.113.10:70000\"",
+            "server = \"203.0.113.10:abc\"",
+            "server = \"2001:db8::1:443\"",
+            "server = \"[not-ipv6]:443\"",
+            "server = \"[2001:db8::1]443\"",
+            "server = \":443\"",
+            "server = \"bad,host.example:443\"",
+            "server = \"bad host:443\"",
+            "server = \"unclosed.example:443",
+            "server = \"example.com:443\" trailing",
+        ] {
+            assert_eq!(parse_server_host(malformed), None, "malformed line: {malformed:?}");
+        }
+    }
+
+    #[test]
+    fn process_names_include_default_and_custom_override_without_duplicates() {
+        assert_eq!(
+            process_names_for_exe(Some(Path::new(r"C:\tools\otter-client.exe")), true, false),
+            vec!["otter-client.exe"]
+        );
+        assert_eq!(
+            process_names_for_exe(Some(Path::new(r"C:\tools\OTTER-CLIENT.EXE")), true, false),
+            vec!["otter-client.exe"]
+        );
+        assert_eq!(
+            process_names_for_exe(Some(Path::new(r"C:\tools\custom-otter.exe")), true, false),
+            vec!["otter-client.exe", "custom-otter.exe"]
+        );
+        assert_eq!(
+            process_names_for_exe(Some(Path::new("/opt/custom-otter")), false, false),
+            vec!["otter-client", "custom-otter"]
+        );
+        assert!(process_names_for_exe(Some(Path::new("/opt/otter")), false, true).is_empty());
+    }
+
+    #[test]
+    fn cached_config_hits_when_fingerprint_and_cert_match_and_misses_otherwise() {
+        let dir = std::env::temp_dir().join(format!(
+            "otto-otter-cache-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("client-1.toml");
+        let crt = dir.join("client-1.crt");
+        let meta = dir.join("client-1.meta");
+        std::fs::write(&crt, "CERT").unwrap();
+        std::fs::write(
+            &cfg,
+            "server = \"203.0.113.5:443\"\ncert_file = \"client-1.crt\"\nsocks_listen = \"127.0.0.1:17800\"\nadmin_listen = \"127.0.0.1:18300\"\nenable_admin = false\n",
+        )
+        .unwrap();
+        let key = config_cache_key("otter://abc#HK", 17800, 18300, "100:200:300");
+        std::fs::write(&meta, &key).unwrap();
+
+        assert_eq!(
+            try_cached_config(&dir, &cfg, &meta, &key, 17800),
+            Some(Some("203.0.113.5".to_string()))
+        );
+        // Changed port or link must miss
+        let other_port = config_cache_key("otter://abc#HK", 17801, 18300, "100:200:300");
+        assert_eq!(try_cached_config(&dir, &cfg, &meta, &other_port, 17801), None);
+        let other_link = config_cache_key("otter://xyz#JP", 17800, 18300, "100:200:300");
+        assert_eq!(try_cached_config(&dir, &cfg, &meta, &other_link, 17800), None);
+        // Deleted cert file must miss
+        std::fs::remove_file(&crt).unwrap();
+        assert_eq!(try_cached_config(&dir, &cfg, &meta, &key, 17800), None);
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

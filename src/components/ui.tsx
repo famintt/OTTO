@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 
 export function Card(props: { className?: string; children: React.ReactNode }) {
   return <div className={"card " + (props.className ?? "")}>{props.children}</div>;
@@ -55,14 +55,16 @@ export function StatCard(props: { icon?: React.ReactNode; label: string; value: 
 }
 
 /** 60-point canvas sparkline with area fill; two series. */
-export function Sparkline(props: { up: number[]; down: number[]; height?: number }) {
+export const Sparkline = memo(function Sparkline(props: { up: number[]; down: number[]; height?: number }) {
   const ref = useRef<HTMLCanvasElement | null>(null);
   useEffect(() => {
+    if (typeof document !== "undefined" && document.hidden) return;
     const cv = ref.current;
     if (!cv) return;
     const dpr = window.devicePixelRatio || 1;
     const w = cv.clientWidth;
     const h = cv.clientHeight || props.height || 92;
+    if (w <= 0 || h <= 0) return;
     cv.width = Math.max(1, Math.floor(w * dpr));
     cv.height = Math.max(1, Math.floor(h * dpr));
     const ctx = cv.getContext("2d");
@@ -114,7 +116,7 @@ export function Sparkline(props: { up: number[]; down: number[]; height?: number
     draw(props.up, upColor, "rgba(57,197,187,0.22)");
   }, [props.up, props.down, props.height]);
   return <canvas ref={ref} className="spark-wrap" style={{ width: "100%", height: props.height ?? 92, display: "block" }} />;
-}
+});
 
 export function Ring(props: { percent: number; size?: number; label?: string; sub?: string }) {
   const size = props.size ?? 62;
@@ -131,8 +133,9 @@ export function Ring(props: { percent: number; size?: number; label?: string; su
           style={{ transition: "stroke-dashoffset 300ms ease" }}
         />
       </svg>
-      <div style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center", fontSize: 11, color: "var(--text-2)" }}>
-        {props.label ?? ""}
+      <div style={{ position: "absolute", inset: 0, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", lineHeight: 1.15 }}>
+        <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-2)" }}>{props.label ?? ""}</span>
+        {props.sub ? <span style={{ fontSize: 9.5, color: "var(--text-dim)" }}>{props.sub}</span> : null}
       </div>
     </div>
   );
@@ -152,4 +155,6 @@ export const Icons = {
   chip: (<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><rect x="7" y="7" width="10" height="10" rx="2" /><path d="M10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4" /></svg>),
   pulse: (<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3 12h4l2 6 4-14 2 8h6" /></svg>),
   clock: (<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>),
+  bolt: (<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M13 2 4.5 13.5H12L11 22l8.5-11.5H12L13 2z" /></svg>),
+  sliders: (<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0" /><circle cx="16" cy="6" r="2" /><circle cx="10" cy="12" r="2" /><circle cx="18" cy="18" r="2" /></svg>),
 };

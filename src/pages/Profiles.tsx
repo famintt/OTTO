@@ -13,9 +13,11 @@ export default function Profiles() {
   const [revealed, setRevealed] = useState<Set<number>>(new Set());
   const [showInput, setShowInput] = useState(false);
   const pending = useRef(false);
+  const alive = useRef(true);
 
   const load = async () => {
     const [profiles, settings] = await Promise.all([api.profiles(), api.settingsGet()]);
+    if (!alive.current) return;
     setList(profiles); setActive(settings.active_profile); setLoaded(true);
     setRevealed(new Set());
   };
@@ -26,14 +28,22 @@ export default function Profiles() {
     setBusy(true); setErr(null); setRevealed(new Set());
     try {
       await action();
+      if (!alive.current) return;
       if (reload) {
         try { await load(); }
-        catch (e) { setErr(label + "已完成，但配置列表读取失败：" + redactSensitiveUrls(String(e))); }
+        catch (e) { if (alive.current) setErr(label + "已完成，但配置列表读取失败：" + redactSensitiveUrls(String(e))); }
       }
-    } catch (e) { setErr(label + "失败：" + redactSensitiveUrls(String(e))); }
-    finally { pending.current = false; setBusy(false); }
+    } catch (e) { if (alive.current) setErr(label + "失败：" + redactSensitiveUrls(String(e))); }
+    finally {
+      pending.current = false;
+      if (alive.current) setBusy(false);
+    }
   };
-  useEffect(() => { void run("读取配置", load, false); }, []);
+  useEffect(() => {
+    alive.current = true;
+    void run("读取配置", load, false);
+    return () => { alive.current = false; pending.current = false; };
+  }, []);
 
   const add = () => {
     const value = url.trim();
@@ -83,7 +93,7 @@ export default function Profiles() {
           <span className="hint">{loaded ? list.length + " 条" : "未载入"}</span>
           <button className="btn ghost" disabled={busy} onClick={() => void run("读取配置", load, false)}>刷新列表</button>
         </div>
-        {loaded && list.length > 0 ? <div className="hint" style={{ marginBottom: 8 }}>已导入的配置需点击对应的「启用」；代理页只显示正在使用的配置，可在内核停止时预选节点。</div> : null}
+        {loaded && list.length > 0 ? <div className="hint" style={{ marginBottom: 8 }}>新导入的配置会自动启用；也可点击其他配置的「启用」切换，代理页支持在内核停止时预选节点。</div> : null}
         {!loaded ? <div className="empty" role="status">{busy ? "配置加载中…" : "配置未载入，请刷新列表重试"}</div> : list.length === 0 ? <div className="empty">还没有配置,先在上面粘贴一条订阅或节点链接</div> : (
           <div className="list">
             {list.map((p) => (

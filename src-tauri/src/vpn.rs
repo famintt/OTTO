@@ -40,9 +40,37 @@ pub(crate) fn with_android_class<T>(
         })
         .map_err(|e| format!("JNI 引用帧失败: {e}"))
         .and_then(|result| result);
-    // JNI 调用抛异常时必须清掉线程的 pending exception，后续清理调用才能正常执行。
-    if result.is_err() {
-        let _ = env.exception_clear();
+    // JNI 调用抛异常时先提取真实 Kotlin/Java 异常信息再清掉 pending exception，后续清理才能正常执行。
+    if let Err(mut msg) = result {
+        if env.exception_check().unwrap_or(false) {
+            if let Ok(ex) = env.exception_occurred() {
+                let _ = env.exception_clear();
+                let detail = env
+                    .with_local_frame(8, |env| {
+                        let text = env
+                            .call_method(&ex, "toString", "()Ljava/lang/String;", &[])
+                            .and_then(|v| v.l())
+                            .ok()
+                            .and_then(|obj| {
+                                let js = jni::objects::JString::from(obj);
+                                env.get_string(&js)
+                                    .ok()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                            });
+                        Ok::<_, jni::errors::Error>(text)
+                    })
+                    .ok()
+                    .flatten();
+                let _ = env.exception_clear();
+                let _ = env.delete_local_ref(ex);
+                if let Some(detail) = detail.filter(|s| !s.trim().is_empty()) {
+                    msg = format!("{msg}: {detail}");
+                }
+            } else {
+                let _ = env.exception_clear();
+            }
+        }
+        return Err(msg);
     }
     result
 }
@@ -119,6 +147,55 @@ pub fn stop() {
 #[cfg(not(target_os = "android"))]
 pub fn stop() {}
 
+/// Android: 非交互式检查是否已授予 VPN 权限（绝不弹系统授权窗口）。非 Android 永远返回 true。
+#[cfg(target_os = "android")]
+pub fn has_permission() -> bool {
+    use jni::objects::JValue;
+    with_android_class("android.net.VpnService", |env, context, class| {
+        env.call_static_method(
+            class,
+            "prepare",
+            "(Landroid/content/Context;)Landroid/content/Intent;",
+            &[JValue::Object(context)],
+        )
+        .and_then(|v| v.l())
+        .map(|intent| intent.is_null())
+        .map_err(|e| format!("检查 VPN 权限失败: {e}"))
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn has_permission() -> bool {
+    true
+}
+
+/// Android:申请 VPN 授权(首次会弹系统窗口并阻塞等待用户点按)。非 Android 永远不需要授权。
+#[cfg(target_os = "android")]
+pub fn ensure_permission() -> Result<(), String> {
+    use jni::objects::JValue;
+    with_android_class("com.famintt.otto.OttoVpn", |env, context, class| {
+        env.call_static_method(
+            class,
+            "ensurePermission",
+            "(Landroid/content/Context;)I",
+            &[JValue::Object(context)],
+        ).and_then(|v| v.i()).map_err(|e| format!("调用 OttoVpn.ensurePermission 失败: {e}"))
+    }).and_then(|code| match code {
+        0 => Ok(()),
+        -1 => Err("等待 VPN 授权超时:请在系统弹窗里点「确定」后重试".into()),
+        -3 => Err("找不到 Android 主界面,无法弹出 VPN 授权窗口".into()),
+        -4 => Err("无法读取 VPN 授权状态".into()),
+        -6 => Err("已取消 VPN 授权".into()),
+        other => Err(format!("VPN 授权失败(错误码 {other})")),
+    })
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn ensure_permission() -> Result<(), String> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     const VPN: &str = include_str!("../../scripts/android/OttoVpn.kt");
@@ -129,7 +206,8 @@ mod tests {
         assert!(VPN.contains("fun requestStart(ctx: Context): Int"));
         assert!(VPN.contains("fun stop(ctx: Context)"));
         assert!(VPN.contains("fun isActive(): Boolean"));
-        assert_eq!(VPN.matches("@JvmStatic").count(), 4);
+        assert!(VPN.contains("fun ensurePermission(ctx: Context): Int"));
+        assert_eq!(VPN.matches("@JvmStatic").count(), 5);
     }
 
     #[test]
@@ -147,6 +225,7 @@ mod tests {
     #[test]
     fn desktop_never_reports_android_vpn_active() {
         assert!(!super::is_active());
+        assert!(super::has_permission());
         assert!(super::request_fd().is_err());
         super::stop();
     }

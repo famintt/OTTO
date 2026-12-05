@@ -109,22 +109,54 @@ def install_otter_kotlin() -> list[str]:
 
 
 PROGUARD_MARK = "# OTTO: JNI 入口,不能被 R8 删掉"
+PROGUARD_PROTECT_RULE = "-keepclassmembers class * implements io.otterproxy.android.OtterProxy$ProtectCallback { public boolean protect(int); }"
 PROGUARD_RULES = PROGUARD_MARK + """
 -keep class com.famintt.otto.OttoVpn { *; }
 -keep class com.famintt.otto.OttoVpnService { *; }
 -keep class com.famintt.otto.OttoOtter { *; }
 -keep class io.otterproxy.android.** { *; }
-"""
+""" + PROGUARD_PROTECT_RULE + "\n"
 
 
 def patch_proguard() -> bool:
     """release 构建会跑 R8:被 Rust 通过类名反射调用的 Kotlin 类必须保留。"""
     f = GEN / "proguard-rules.pro"
     text = f.read_text(encoding="utf-8") if f.is_file() else ""
-    if PROGUARD_MARK in text:
-        return False
-    f.write_text(text.rstrip() + "\n" + PROGUARD_RULES, encoding="utf-8")
-    return True
+    if PROGUARD_MARK not in text:
+        f.write_text(text.rstrip() + "\n" + PROGUARD_RULES, encoding="utf-8")
+        return True
+    if PROGUARD_PROTECT_RULE not in text:
+        f.write_text(text.rstrip() + "\n" + PROGUARD_PROTECT_RULE + "\n", encoding="utf-8")
+        return True
+    return False
+
+
+def clean_stale_assets() -> list[str]:
+    """清理 Android assets 里遗留的 Windows 可执行文件（如 mihomo.exe / otter-client.exe）。"""
+    assets_dir = GEN / "src" / "main" / "assets"
+    if not assets_dir.is_dir():
+        return []
+    removed = []
+    for f in sorted(assets_dir.glob("*.exe")):
+        f.unlink()
+        removed.append(f.name)
+    return removed
+
+
+def clean_empty_jni_libs() -> list[str]:
+    """清理 jniLibs 里残留的 0 字节占位 .so（如未构建 ABI 的 libotto_lib.so）。"""
+    if not JNI.is_dir():
+        return []
+    removed = []
+    for f in sorted(JNI.rglob("*.so")):
+        if not f.is_symlink() and f.is_file() and f.stat().st_size == 0:
+            rel = str(f.relative_to(JNI)).replace("\\", "/")
+            f.unlink()
+            removed.append(rel)
+    for d in sorted(JNI.iterdir()):
+        if d.is_dir() and d.name not in ABIS and not any(d.iterdir()):
+            d.rmdir()
+    return removed
 
 
 def patch_gradle() -> bool:
@@ -184,6 +216,12 @@ def main() -> int:
     print("kotlin:", ", ".join(kt) if kt else "无源文件")
     print("manifest:", "已打补丁" if patch_manifest() else "已是最新")
     print("proguard:", "已打补丁" if patch_proguard() else "已是最新")
+    pruned = clean_stale_assets()
+    if pruned:
+        print("pruned stale assets:", ", ".join(pruned))
+    pruned_so = clean_empty_jni_libs()
+    if pruned_so:
+        print("pruned empty jniLibs:", ", ".join(pruned_so))
     return 0
 
 

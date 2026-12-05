@@ -1,8 +1,11 @@
 //! Unified, atomic settings/profile persistence. Legacy JSON files are read once and retained.
+#[cfg(any(windows, target_os = "macos", test))]
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use crate::model::{Profile, Settings};
@@ -81,12 +84,12 @@ pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Str
 }
 
 #[cfg(not(windows))]
-fn replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn replace(source: &Path, destination: &Path) -> std::io::Result<()> {
     fs::rename(source, destination)
 }
 
 #[cfg(windows)]
-fn replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub(crate) fn replace(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     extern "system" {
@@ -106,6 +109,142 @@ fn replace(source: &Path, destination: &Path) -> std::io::Result<()> {
         }
     };
     if ok != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+static DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// 移动端在 setup 里用 Tauri 的 app_data_dir 覆盖(Android: /data/data/<pkg>/files)
+pub fn set_app_dir(p: PathBuf) {
+    let _ = DIR_OVERRIDE.set(p);
+}
+
+// A portable marker is resolved beside the executable, never against the
+// current working directory (which may be changed by a shortcut or launcher).
+pub(crate) fn portable_app_dir(executable: &Path) -> Option<PathBuf> {
+    let directory = executable.parent()?;
+    directory
+        .join("portable.flag")
+        .is_file()
+        .then(|| directory.join("data"))
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn resolve_windows_app_dir(
+    override_dir: Option<&Path>,
+    data_dir: Option<&OsStr>,
+    executable: Option<&Path>,
+    appdata: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    if let Some(p) = override_dir {
+        return Ok(p.to_path_buf());
+    }
+    if let Some(p) = data_dir.filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(p));
+    }
+    if let Some(directory) = executable.and_then(portable_app_dir) {
+        return Ok(directory);
+    }
+    let base = appdata
+        .filter(|p| !p.is_empty())
+        .ok_or("APPDATA 未设置，无法可靠定位应用数据目录")?;
+    Ok(PathBuf::from(base).join("OTTO"))
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn resolve_macos_app_dir(
+    override_dir: Option<&Path>,
+    data_dir: Option<&OsStr>,
+    executable: Option<&Path>,
+    home: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    if let Some(p) = override_dir {
+        return Ok(p.to_path_buf());
+    }
+    if let Some(p) = data_dir.filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(p));
+    }
+    if let Some(directory) = executable.and_then(portable_app_dir) {
+        return Ok(directory);
+    }
+    let home = home
+        .filter(|p| !p.is_empty())
+        .ok_or("HOME 未设置，无法可靠定位应用数据目录")?;
+    Ok(PathBuf::from(home)
+        .join("Library")
+        .join("Application Support")
+        .join("com.famintt.otto"))
+}
+
+#[cfg(any(target_os = "macos", all(windows, test)))]
+pub(crate) fn try_macos_app_dir() -> Result<PathBuf, String> {
+    let data_dir = std::env::var_os("OTTO_DATA_DIR");
+    let exe = std::env::current_exe().ok();
+    let home = std::env::var_os("HOME");
+    resolve_macos_app_dir(
+        DIR_OVERRIDE.get().map(PathBuf::as_path),
+        data_dir.as_deref(),
+        exe.as_deref(),
+        home.as_deref(),
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn try_windows_app_dir() -> Result<PathBuf, String> {
+    let data_dir = std::env::var_os("OTTO_DATA_DIR");
+    let exe = std::env::current_exe().ok();
+    let appdata = std::env::var_os("APPDATA");
+    resolve_windows_app_dir(
+        DIR_OVERRIDE.get().map(PathBuf::as_path),
+        data_dir.as_deref(),
+        exe.as_deref(),
+        appdata.as_deref(),
+    )
+}
+
+/// Portable 使用程序旁的 data，其余桌面端保留历史数据位置。
+pub fn app_dir() -> PathBuf {
+    if let Some(p) = DIR_OVERRIDE.get() {
+        return p.clone();
+    }
+    if let Some(p) = std::env::var_os("OTTO_DATA_DIR").filter(|p| !p.is_empty()) {
+        return PathBuf::from(p);
+    }
+    if let Some(directory) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| portable_app_dir(&exe))
+    {
+        return directory;
+    }
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("APPDATA")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        return base.join("OTTO");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        return home
+            .join("Library")
+            .join("Application Support")
+            .join("com.famintt.otto");
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
+    {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+            .unwrap_or_else(|| PathBuf::from("."));
+        return base.join("OTTO");
+    }
+    #[allow(unreachable_code)]
+    PathBuf::from(".")
 }
 
 pub fn next_settings(old: &Settings, mut candidate: Settings) -> Result<Settings, String> {
@@ -218,5 +357,101 @@ mod tests {
         let result = commit_change(|| Err("invalid config".into()),
             || { *persisted.borrow_mut() = true; Ok(()) }, |_| Ok(()));
         assert!(result.unwrap_err().contains("已恢复")); assert!(!*persisted.borrow());
+    }
+
+    #[test]
+    fn marker_keeps_portable_data_beside_the_executable() {
+        let root = sandbox("portable");
+        let directory = root.join("Program Files").join("OTTO");
+        fs::create_dir_all(&directory).unwrap();
+        let executable = directory.join("OTTO.exe");
+        let marker = directory.join("portable.flag");
+        assert_eq!(portable_app_dir(&executable), None);
+        fs::write(&marker, b"").unwrap();
+        assert_eq!(portable_app_dir(&executable), Some(directory.join("data")));
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        assert_eq!(portable_app_dir(&executable), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn app_dir_resolution_respects_override_env_portable_and_platform_defaults() {
+        let root = sandbox("appdir");
+        let directory = root.join("PortableApp");
+        fs::create_dir_all(&directory).unwrap();
+        let executable = directory.join("OTTO.exe");
+        let marker = directory.join("portable.flag");
+        fs::write(&marker, b"").unwrap();
+
+        let override_dir = root.join("override");
+        let custom_dir = root.join("custom");
+        let appdata_dir = root.join("appdata");
+        let home_dir = root.join("home");
+
+        assert_eq!(
+            resolve_windows_app_dir(
+                Some(&override_dir),
+                Some(custom_dir.as_os_str()),
+                Some(&executable),
+                Some(appdata_dir.as_os_str()),
+            )
+            .unwrap(),
+            override_dir
+        );
+        assert_eq!(
+            resolve_windows_app_dir(
+                None,
+                Some(custom_dir.as_os_str()),
+                Some(&executable),
+                Some(appdata_dir.as_os_str()),
+            )
+            .unwrap(),
+            custom_dir
+        );
+        assert_eq!(
+            resolve_windows_app_dir(
+                None,
+                Some(OsStr::new("")),
+                Some(&executable),
+                Some(appdata_dir.as_os_str()),
+            )
+            .unwrap(),
+            directory.join("data")
+        );
+        fs::remove_file(&marker).unwrap();
+        assert_eq!(
+            resolve_windows_app_dir(
+                None,
+                None,
+                Some(&executable),
+                Some(appdata_dir.as_os_str()),
+            )
+            .unwrap(),
+            appdata_dir.join("OTTO")
+        );
+        assert!(resolve_windows_app_dir(None, None, Some(&executable), None).is_err());
+
+        assert_eq!(
+            resolve_macos_app_dir(None, None, Some(&executable), Some(home_dir.as_os_str()))
+                .unwrap(),
+            home_dir
+                .join("Library")
+                .join("Application Support")
+                .join("com.famintt.otto")
+        );
+        assert_eq!(
+            resolve_macos_app_dir(
+                None,
+                Some(custom_dir.as_os_str()),
+                Some(&executable),
+                Some(home_dir.as_os_str()),
+            )
+            .unwrap(),
+            custom_dir
+        );
+        assert!(resolve_macos_app_dir(None, None, Some(&executable), None).is_err());
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,7 +1,7 @@
 ; Vendored Tauri CLI 2.13.0 NSIS template (Apache-2.0 OR MIT).
 ; Upstream: https://github.com/tauri-apps/tauri/tree/tauri-cli-v2.13.0/crates/tauri-bundler/src/bundle/windows/nsis
 ; Original template SHA-256: 4f4007e6616f20da01f6dc1f6f0fd830ddaa3c68f3a31dc8531fa7cc3e3b5caa
-; OTTO changes: use the compatible reinstall page and its StrRep helper.
+; OTTO changes: use the compatible reinstall page and its StrRep helper, request highest execution level for currentUser, and delete $APPDATA\OTTO on full data removal.
 Target {{installer_target}}
 Unicode {{unicode}}
 ManifestDPIAware true
@@ -163,7 +163,8 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !endif
 
 !if "${INSTALLMODE}" == "currentUser"
-  RequestExecutionLevel user
+  ; Per-user registration remains unchanged; elevated TUN processes need matching rights.
+  RequestExecutionLevel highest
 !endif
 
 !if "${INSTALLMODE}" == "both"
@@ -663,8 +664,13 @@ Section Uninstall
     DeleteRegKey /ifempty HKCU "${MANUKEY}"
 
     SetShellVarContext current
-    RmDir /r "$APPDATA\${BUNDLEID}"
-    RmDir /r "$LOCALAPPDATA\${BUNDLEID}"
+    ${If} $APPDATA != ""
+      RmDir /r "$APPDATA\OTTO"
+      RmDir /r "$APPDATA\${BUNDLEID}"
+    ${EndIf}
+    ${If} $LOCALAPPDATA != ""
+      RmDir /r "$LOCALAPPDATA\${BUNDLEID}"
+    ${EndIf}
   ${EndIf}
 
   !ifmacrodef NSIS_HOOK_POSTUNINSTALL

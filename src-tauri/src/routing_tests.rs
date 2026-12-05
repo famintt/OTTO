@@ -1,5 +1,5 @@
 //! Uses only loopback fixtures and an isolated work directory. Never changes OS proxy or TUN.
-use crate::proxy::build_config_checked;
+use crate::proxy::{build_config_checked, build_config_checked_with_bypass, OtterBypass};
 use crate::model::Settings;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -275,4 +275,91 @@ fn real_mihomo_generated_config_starts_offline_and_global_follows_selected_node(
     assert!(!std::fs::read_to_string(core.directory.join("core.log"))
         .unwrap()
         .contains("start download"));
+}
+
+#[test]
+fn real_mihomo_validates_desktop_tun_otter_bypass_config() {
+    use std::os::windows::process::CommandExt;
+    let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/mihomo.exe");
+    assert!(exe.is_file(), "real mihomo binary is required");
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "otto-tun-otter-validate-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bypass = OtterBypass {
+        process_names: vec!["otter-client.exe".into(), "custom-otter.exe".into()],
+        domains: vec!["otter.example.com".into()],
+        ipv4s: vec!["203.0.113.10".parse().unwrap(), "198.51.100.20".parse().unwrap()],
+        ipv6s: vec!["2001:db8::10".parse().unwrap()],
+    };
+    for mode in ["rule", "global"] {
+        for ipv6 in [false, true] {
+            let settings = Settings {
+                tun: true,
+                ipv6,
+                mode: mode.into(),
+                ctl_secret: "0123456789abcdef".into(),
+                ..Settings::default()
+            };
+            let yaml = build_config_checked_with_bypass(
+                &settings,
+                &[],
+                &[],
+                &[("KR-DANDAN-otter".into(), 17800)],
+                None,
+                &bypass,
+            )
+            .unwrap();
+            let cfg_path = dir.join(format!("config-{mode}-v6-{ipv6}.yaml"));
+            std::fs::write(&cfg_path, &yaml).unwrap();
+            let out = Command::new(&exe)
+                .args(["-t", "-d"])
+                .arg(&dir)
+                .arg("-f")
+                .arg(&cfg_path)
+                .stdin(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mihomo -t rejected TUN+Otter config (mode={mode}, ipv6={ipv6}):\nstdout: {}\nstderr: {}\nyaml:\n{yaml}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+
+            // Also validate Android tun_fd config (stack: gvisor, find-process-mode: off, sniffer, dns-hijack)
+            let android_yaml = build_config_checked(
+                &settings,
+                &[],
+                &[],
+                &[("KR-DANDAN-otter".into(), 17800)],
+                Some(57),
+            )
+            .unwrap();
+            let android_cfg_path = dir.join(format!("android-{mode}-v6-{ipv6}.yaml"));
+            std::fs::write(&android_cfg_path, &android_yaml).unwrap();
+            let android_out = Command::new(&exe)
+                .args(["-t", "-d"])
+                .arg(&dir)
+                .arg("-f")
+                .arg(&android_cfg_path)
+                .stdin(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .output()
+                .unwrap();
+            assert!(
+                android_out.status.success(),
+                "mihomo -t rejected Android tun_fd config (mode={mode}, ipv6={ipv6}):\nstdout: {}\nstderr: {}\nyaml:\n{android_yaml}",
+                String::from_utf8_lossy(&android_out.stdout),
+                String::from_utf8_lossy(&android_out.stderr),
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

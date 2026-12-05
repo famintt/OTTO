@@ -1,10 +1,29 @@
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::model::{Connection, CoreStatus, ProxyNode, Snapshot};
 use crate::state::AppState;
+
+/// 复用单个本地控制器 HTTP 客户端，避免每秒 `snapshot`/`proxies`/`connections` 轮询重建 TLS 与连接池。
+pub(crate) fn local_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(2))
+                .pool_idle_timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|e| format!("无法创建本地控制客户端: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
 
 /// mihomo 可执行文件名(macOS/Linux 无 .exe 后缀)
 fn core_name() -> &'static str {
@@ -202,7 +221,22 @@ fn prepare_configuration_for_generation(state: &AppState, settings: &crate::mode
     let mut prepared = candidate_from_profiles(state, settings, profiles)?;
     prepared.expected_generation = generation;
     let otter = crate::proxy::preview_otter(&prepared.otter_links);
-    let body = crate::proxy::build_config_checked(settings, &prepared.nodes, &prepared.clash, &otter, None)?;
+    let bypass = if !otter.is_empty() && !cfg!(target_os = "android") {
+        crate::proxy::OtterBypass {
+            process_names: crate::otter::process_names(state),
+            ..Default::default()
+        }
+    } else {
+        crate::proxy::OtterBypass::default()
+    };
+    let body = crate::proxy::build_config_checked_with_bypass(
+        settings,
+        &prepared.nodes,
+        &prepared.clash,
+        &otter,
+        None,
+        &bypass,
+    )?;
     let exe = require_core(state)?;
     let cfg = state.work.join(format!("config-check-{:016x}.yaml", rand::random::<u64>()));
     std::fs::write(&cfg, body).map_err(|e| format!("写入候选配置失败: {e}"))?;
@@ -289,6 +323,11 @@ pub fn start(app: &AppHandle, state: &AppState) -> Result<CoreStatus, String> {
 
 /// Execute the token reserved by the caller; never create a fresh intent after queueing.
 pub fn start_with_intent(app: &AppHandle, state: &AppState, generation: u64) -> Result<CoreStatus, String> {
+    // 仅用微秒级锁拍下 settings+profiles 快照后立刻释放 mutation，防止启动期间阻塞 UI 查询与操作。
+    let snapshot = {
+        let _mutation = state.mutation.lock().unwrap();
+        (state.settings(), state.profiles.lock().unwrap().clone())
+    };
     let result = {
         let _lifecycle = state.lifecycle.lock().unwrap();
         (|| {
@@ -313,7 +352,8 @@ pub fn start_with_intent(app: &AppHandle, state: &AppState, generation: u64) -> 
                 stop_locked(state, generation)?;
                 ensure_generation(state, generation)?;
             }
-            let prepared = candidate(state, &state.settings())?;
+            let (settings, profiles) = snapshot;
+            let prepared = candidate_from_profiles(state, &settings, &profiles)?;
             start_prepared_locked(app, state, generation, prepared, true)
         })()
     };
@@ -327,8 +367,10 @@ pub fn restart(app: &AppHandle, state: &AppState) -> Result<CoreStatus, String> 
 pub fn restart_with_intent(app: &AppHandle, state: &AppState, generation: u64) -> Result<CoreStatus, String> {
     let prepared = (|| {
         ensure_generation(state, generation)?;
-        let settings = state.settings();
-        let profiles = state.profiles.lock().unwrap().clone();
+        let (settings, profiles) = {
+            let _mutation = state.mutation.lock().unwrap();
+            (state.settings(), state.profiles.lock().unwrap().clone())
+        };
         prepare_configuration_for_generation(state, &settings, &profiles, generation)
     })();
     match prepared {
@@ -378,12 +420,95 @@ fn restart_prepared_with_intent(app: &AppHandle, state: &AppState, prepared: Pre
         let _lifecycle = state.lifecycle.lock().unwrap();
         (|| {
             ensure_generation(state, generation)?;
-            stop_locked(state, generation)?;
+            // 桌面端切换 TUN / allow_lan / ipv6 等设置重载 mihomo 时，若 Otter 链接未变且实例全部健康，
+            // 保留已运行的 otter-client 进程不重启，避免 16 节点重复启停。
+            let preserve_otter = !cfg!(target_os = "android")
+                && !prepared.otter_links.is_empty()
+                && crate::otter::can_reuse_live(state, &prepared.otter_links);
+            stop_locked_opts(state, generation, !preserve_otter)?;
             ensure_generation(state, generation)?;
             start_prepared_locked(app, state, generation, prepared, true)
         })()
     };
     publish_result(app, state, generation, result)
+}
+
+/// 仅修改 `mode` 或 `log_level` 时走控制器热更新（<5ms），不重启 mihomo 与 Otter，并同步更新磁盘 config.yaml。
+pub fn hot_patch_config(
+    state: &AppState,
+    settings: &crate::model::Settings,
+    expected_generation: u64,
+) -> Result<(), String> {
+    let session = {
+        let _lifecycle = state.lifecycle.lock().unwrap();
+        ensure_generation(state, expected_generation)?;
+        let session = controller_session(state)?;
+        if session.generation != expected_generation {
+            return Err(cancelled_error());
+        }
+        session
+    };
+    let mode = settings.mode.clone();
+    let log_level = settings.log_level.clone();
+    let url = session.url("/configs");
+    let secret = session.secret.clone();
+    let patch_body = serde_json::json!({
+        "mode": mode,
+        "log-level": log_level,
+    });
+    let run = move || {
+        tauri::async_runtime::block_on(async move {
+            let client = local_http_client()?;
+            let mut req = client
+                .patch(&url)
+                .timeout(Duration::from_secs(3))
+                .json(&patch_body);
+            if !secret.is_empty() {
+                req = req.bearer_auth(&secret);
+            }
+            let response = req
+                .send()
+                .await
+                .map_err(|e| format!("热更新内核配置失败: {e}"))?;
+            if !response.status().is_success() {
+                return Err(format!("热更新内核配置返回 {}", response.status()));
+            }
+            Ok(())
+        })
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(run)
+            .join()
+            .map_err(|_| "热更新配置线程异常中断".to_string())??;
+    } else {
+        run()?;
+    }
+    ensure_session(state, &session)?;
+    let cfg_path = state.work.join("config.yaml");
+    if let Ok(text) = std::fs::read_to_string(&cfg_path) {
+        if let Ok(mut doc) = serde_yaml::from_str::<serde_yaml::Value>(&text) {
+            if let Some(map) = doc.as_mapping_mut() {
+                map.insert(
+                    serde_yaml::Value::String("mode".into()),
+                    serde_yaml::Value::String(settings.mode.clone()),
+                );
+                map.insert(
+                    serde_yaml::Value::String("log-level".into()),
+                    serde_yaml::Value::String(settings.log_level.clone()),
+                );
+                if let Ok(serialized) = serde_yaml::to_string(&doc) {
+                    let mut out = String::from("# 由 OTTO 生成,请勿手工编辑\n");
+                    out.push_str(&serialized);
+                    let _ = std::fs::write(&cfg_path, out);
+                }
+            }
+        }
+    }
+    state.push_log(
+        "info",
+        format!("已热更新内核配置 mode={} log-level={}", settings.mode, settings.log_level),
+    );
+    Ok(())
 }
 
 struct StartupGuard<'a> {
@@ -407,19 +532,38 @@ impl Drop for StartupGuard<'_> {
                 rt.stop_requested = true;
             }
         }
-        if self.vpn_requested { crate::vpn::stop(); }
-        if self.proxy_touched {
-            if let Err(e) = crate::sysproxy::disable() {
-                self.state.push_log("error", format!("启动回滚未能恢复系统代理: {e}"));
-            }
-        }
         if self.otter_touched {
             if let Err(error) = crate::otter::stop_state(self.state) {
                 self.state.runtime.lock().unwrap().stop_requested = true;
                 self.state.push_log("error", format!("启动回滚未能停止 Otter: {error}"));
             }
         }
+        if self.vpn_requested { crate::vpn::stop(); }
+        if self.proxy_touched {
+            if let Err(e) = crate::sysproxy::disable() {
+                self.state.push_log("error", format!("启动回滚未能恢复系统代理: {e}"));
+            }
+        }
     }
+}
+
+fn map_otter_ports_by_link(
+    otter_links: &[String],
+    started_by_link: &[(String, u16)],
+) -> Vec<(String, u16)> {
+    otter_links
+        .iter()
+        .enumerate()
+        .map(|(index, link)| {
+            let name = crate::proxy::otter_display_name(link, index);
+            let port = started_by_link
+                .iter()
+                .find(|(started_link, _)| started_link == link)
+                .map(|(_, p)| *p)
+                .unwrap_or(1);
+            (name, port)
+        })
+        .collect()
 }
 
 fn start_prepared_locked(app: &AppHandle, state: &AppState, generation: u64, prepared: PreparedConfig, reset_restarts: bool) -> Result<(), String> {
@@ -431,33 +575,22 @@ fn start_prepared_locked(app: &AppHandle, state: &AppState, generation: u64, pre
     let verify_tun = cfg!(windows) && eff.tun;
     let requested_log_level = eff.log_level.clone();
     eff.log_level = crate::tun::startup_log_level(&requested_log_level, verify_tun).to_string();
-    // Android 的 JNI 桥只持有一个全局 Otter 句柄,只启用当前选中的那个节点;
-    // 其余节点仍留在配置里但指向一个没有监听者的端口,名称与分组因此保持稳定。
-    let wanted_links = if cfg!(target_os = "android") && otter_links.len() > 1 {
-        let selected = eff.proxy_selections.get(&eff.active_profile).cloned();
-        let index = selected
-            .as_deref()
-            .and_then(|name| {
-                otter_links
-                    .iter()
-                    .enumerate()
-                    .position(|(i, link)| crate::proxy::otter_display_name(link, i) == name)
-            })
-            .unwrap_or(0);
-        let name = crate::proxy::otter_display_name(&otter_links[index], index);
-        state.push_log(
-            "info",
-            format!("Android 只启用一个 Otter 节点:{name}(其余 {} 个节点需在其他端使用)", otter_links.len() - 1),
-        );
-        vec![otter_links[index].clone()]
-    } else {
-        otter_links.clone()
-    };
+    // Android 必须先建立 VpnService 再启动 Otter,使 OttoVpn.service() 非空并走 startWithVpnService。
+    #[cfg(target_os = "android")]
+    let tun_fd = if eff.tun {
+        resources.vpn_requested = true;
+        Some(crate::vpn::request_fd()?)
+    } else { None };
+    #[cfg(not(target_os = "android"))]
+    let tun_fd: Option<i32> = None;
+    ensure_generation(state, generation)?;
+    // 桌面端与 Android (`libotter_android.so` InstanceRegistry) 均支持多句柄并发启动全部 Otter 节点。
+    let wanted_links = otter_links.clone();
     if !otter_links.is_empty() {
-        resources.otter_touched = true;
-        let current = crate::otter::status_of(state);
-        let same_links = state.otter.lock().unwrap().links == wanted_links;
-        if !same_links || !current.running || current.count != wanted_links.len() || current.error.is_some() {
+        let must_restart_android_vpn = cfg!(target_os = "android") && eff.tun;
+        let can_reuse = !must_restart_android_vpn && crate::otter::can_reuse_live(state, &wanted_links);
+        if !can_reuse {
+            resources.otter_touched = true;
             let ready = crate::otter::start_all_silent(app, state, &wanted_links)?;
             if ready.error.is_some() || ready.count != wanted_links.len() {
                 return Err(ready.error.unwrap_or_else(|| "Otter 节点未全部就绪".into()));
@@ -468,20 +601,12 @@ fn start_prepared_locked(app: &AppHandle, state: &AppState, generation: u64, pre
     let otter: Vec<(String, u16)> = if otter_links.is_empty() {
         Vec::new()
     } else {
-        let started = crate::otter::socks_list(state);
-        otter_links
-            .iter()
-            .enumerate()
-            .map(|(index, link)| {
-                let name = crate::proxy::otter_display_name(link, index);
-                let port = started.iter().find(|(n, _)| *n == name).map(|(_, p)| *p).unwrap_or(1);
-                (name, port)
-            })
-            .collect()
+        let started = crate::otter::socks_by_link(state);
+        map_otter_ports_by_link(&otter_links, &started)
     };
     if !otter_links.is_empty() {
         let live = otter.iter().filter(|(_, port)| *port > 1).count();
-        let required = if cfg!(target_os = "android") { 1 } else { otter_links.len() };
+        let required = otter_links.len();
         if live < required { return Err("Otter 节点未全部就绪".into()); }
     }
     let mixed = pick_port(eff.mixed_port, 100);
@@ -498,18 +623,21 @@ fn start_prepared_locked(app: &AppHandle, state: &AppState, generation: u64, pre
     }
     eff.mixed_port = mixed;
     eff.ctl_port = ctl;
-    #[cfg(target_os = "android")]
-    let tun_fd = if eff.tun {
-        resources.vpn_requested = true;
-        Some(crate::vpn::request_fd()?)
-    } else { None };
-    #[cfg(not(target_os = "android"))]
-    let tun_fd: Option<i32> = None;
+    ensure_generation(state, generation)?;
+    // 在启动 mihomo(桌面 TUN 尚未接管路由)之前解析 Otter 服务器域名并构建旁路表。
+    let otter_bypass = if !otter_links.is_empty() && tun_fd.is_none() {
+        let hosts = crate::otter::server_hosts(state);
+        let procs = crate::otter::process_names(state);
+        crate::proxy::OtterBypass::resolve(&hosts, procs)
+    } else {
+        crate::proxy::OtterBypass::default()
+    };
     ensure_generation(state, generation)?;
     let cfg = state.work.join("config.yaml");
-    let body = crate::proxy::build_config_checked(&eff, &nodes, &clash, &otter, tun_fd)?;
+    let body = crate::proxy::build_config_checked_with_bypass(&eff, &nodes, &clash, &otter, tun_fd, &otter_bypass)?;
     std::fs::write(&cfg, body).map_err(|e| format!("写入配置失败: {e}"))?;
-    validate_config(state, &exe, &state.work, &cfg, generation)?;
+    // 冷启动直接拉起 mihomo 并通过 stdout/stderr 实时捕获配置错误，避免多起一次 `mihomo -t` 子进程；
+    // 运行中修改配置前已由 prepare_configuration_for_generation 做过 `-t` 预检。
     ensure_generation(state, generation)?;
     let mut cmd = Command::new(&exe);
     cmd.arg("-d").arg(&state.work).arg("-f").arg(&cfg);
@@ -529,12 +657,18 @@ fn start_prepared_locked(app: &AppHandle, state: &AppState, generation: u64, pre
     loop {
         ensure_generation(state, generation)?;
         if let Some(code) = resources.child.as_mut().unwrap().try_wait().map_err(|e| format!("检查内核失败: {e}"))? {
-            return Err(format!("内核启动后立即退出(退出码 {code:?}),请查看日志页的 mihomo 输出"));
+            // 给管道线程一小段时间读完最后一行 fatal/error 日志。
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let detail = startup.lock().unwrap().last_error();
+            return Err(match detail {
+                Some(line) => format!("内核启动后立即退出(退出码 {code:?}): {line}"),
+                None => format!("内核启动后立即退出(退出码 {code:?}),请查看日志页的 mihomo 输出"),
+            });
         }
         // mihomo keeps serving the controller and mixed port when TUN initialization fails.
         // Only this child's listener event can establish TUN readiness.
         if startup.lock().unwrap().check(started.elapsed())? { break; }
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     ensure_generation(state, generation)?;
     if verify_tun {
@@ -543,7 +677,7 @@ fn start_prepared_locked(app: &AppHandle, state: &AppState, generation: u64, pre
         if eff.log_level != requested_log_level {
             // Keep the generated file consistent with both settings and the restored live level.
             eff.log_level = requested_log_level;
-            let body = crate::proxy::build_config_checked(&eff, &nodes, &clash, &otter, tun_fd)?;
+            let body = crate::proxy::build_config_checked_with_bypass(&eff, &nodes, &clash, &otter, tun_fd, &otter_bypass)?;
             std::fs::write(&cfg, body).map_err(|e| format!("恢复配置日志等级失败: {e}"))?;
         }
     }
@@ -586,28 +720,48 @@ fn start_prepared_locked(app: &AppHandle, state: &AppState, generation: u64, pre
 /// The API is checked only after the child emitted its successful TUN listener event.
 /// Reading /configs alone is insufficient: configuration intent can outlive a failed listener.
 fn confirm_tun_startup(port: u16, mixed: u16, secret: &str, requested_level: &str, startup_level: &str) -> Result<(), String> {
-    tauri::async_runtime::block_on(async {
-        let client = reqwest::Client::builder().no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_millis(800))
-            .build().map_err(|e| format!("无法验证 TUN 控制接口: {e}"))?;
-        let url = format!("http://127.0.0.1:{port}/configs");
-        let response = client.get(&url).bearer_auth(secret).send().await
-            .map_err(|e| format!("TUN 已创建但无法连接控制接口: {e}"))?;
-        if !response.status().is_success() { return Err(format!("TUN 控制接口返回 {}", response.status())); }
-        let config: serde_json::Value = response.json().await.map_err(|e| format!("无法读取 TUN 状态: {e}"))?;
-        if config.get("tun").and_then(|tun| tun.get("enable")).and_then(|enabled| enabled.as_bool()) != Some(true)
-            || config.get("mixed-port").and_then(|port| port.as_u64()) != Some(mixed as u64) {
-            return Err("控制接口未确认当前 TUN 与代理端口生效；已取消本次启动".into());
-        }
-        if requested_level != startup_level {
-            let response = client.patch(&url).bearer_auth(secret)
-                .json(&serde_json::json!({ "log-level": requested_level })).send().await
-                .map_err(|e| format!("恢复日志等级失败: {e}"))?;
-            if !response.status().is_success() { return Err(format!("恢复日志等级返回 {}", response.status())); }
-        }
-        Ok(())
-    })
+    let secret = secret.to_string();
+    let requested_level = requested_level.to_string();
+    let startup_level = startup_level.to_string();
+    let run = move || {
+        tauri::async_runtime::block_on(async move {
+            let client = local_http_client()?;
+            let url = format!("http://127.0.0.1:{port}/configs");
+            let response = client
+                .get(&url)
+                .bearer_auth(&secret)
+                .timeout(Duration::from_millis(800))
+                .send()
+                .await
+                .map_err(|e| format!("TUN 已创建但无法连接控制接口: {e}"))?;
+            if !response.status().is_success() { return Err(format!("TUN 控制接口返回 {}", response.status())); }
+            let config: serde_json::Value = response.json().await.map_err(|e| format!("无法读取 TUN 状态: {e}"))?;
+            if config.get("tun").and_then(|tun| tun.get("enable")).and_then(|enabled| enabled.as_bool()) != Some(true)
+                || config.get("mixed-port").and_then(|port| port.as_u64()) != Some(mixed as u64) {
+                return Err("控制接口未确认当前 TUN 与代理端口生效；已取消本次启动".into());
+            }
+            if requested_level != startup_level {
+                let response = client
+                    .patch(&url)
+                    .bearer_auth(&secret)
+                    .timeout(Duration::from_millis(800))
+                    .json(&serde_json::json!({ "log-level": requested_level }))
+                    .send()
+                    .await
+                    .map_err(|e| format!("恢复日志等级失败: {e}"))?;
+                if !response.status().is_success() { return Err(format!("恢复日志等级返回 {}", response.status())); }
+            }
+            Ok(())
+        })
+    };
+    // 防止从 Tokio async 上下文调用时触发 "Cannot start a runtime from within a runtime" 崩溃。
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(run)
+            .join()
+            .map_err(|_| "TUN 控制接口校验线程异常中断".to_string())?
+    } else {
+        run()
+    }
 }
 
 fn spawn_pipe<R: std::io::Read + Send + 'static>(app: AppHandle, pipe: R, startup: std::sync::Arc<std::sync::Mutex<crate::tun::StartupReadiness>>) {
@@ -616,7 +770,7 @@ fn spawn_pipe<R: std::io::Read + Send + 'static>(app: AppHandle, pipe: R, startu
         for line in reader.lines().map_while(Result::ok) {
             startup.lock().unwrap().observe(&line);
             let st = app.state::<AppState>();
-            let level = if line.contains("level=error") {
+            let level = if line.contains("level=error") || line.contains("level=fatal") {
                 "error"
             } else if line.contains("level=warning") {
                 "warning"
@@ -656,11 +810,14 @@ fn clear_runtime(rt: &mut crate::state::Runtime) {
     rt.version = None;
 }
 
-fn cleanup_network(state: &AppState) -> Result<(), String> {
-    crate::vpn::stop();
+fn cleanup_network(state: &AppState, stop_otter: bool) -> Result<(), String> {
     let mut errors = Vec::new();
+    // 先停 Otter 再停 VpnService,避免后台线程在服务关闭后继续调用 protect(fd)。
+    if stop_otter {
+        if let Err(error) = crate::otter::stop_state(state) { errors.push(format!("停止 Otter 失败: {error}")); }
+    }
+    crate::vpn::stop();
     if let Err(error) = crate::sysproxy::disable() { errors.push(format!("恢复系统代理失败: {error}")); }
-    if let Err(error) = crate::otter::stop_state(state) { errors.push(format!("停止 Otter 失败: {error}")); }
     if errors.is_empty() { Ok(()) } else {
         let error = errors.join("; ");
         state.push_log("error", error.clone());
@@ -669,6 +826,10 @@ fn cleanup_network(state: &AppState) -> Result<(), String> {
 }
 
 fn stop_locked(state: &AppState, generation: u64) -> Result<(), String> {
+    stop_locked_opts(state, generation, true)
+}
+
+fn stop_locked_opts(state: &AppState, generation: u64, stop_otter: bool) -> Result<(), String> {
     let child = {
         let mut rt = state.runtime.lock().unwrap();
         rt.stop_requested = true;
@@ -687,7 +848,7 @@ fn stop_locked(state: &AppState, generation: u64) -> Result<(), String> {
             rt.child = Some(child);
         }
     }
-    if let Err(e) = cleanup_network(state) { errors.push(e); }
+    if let Err(e) = cleanup_network(state, stop_otter) { errors.push(e); }
     if errors.is_empty() { Ok(()) } else {
         let error = errors.join("; ");
         state.runtime.lock().unwrap().error = Some(error.clone());
@@ -764,7 +925,7 @@ fn observe_exit(state: &AppState) -> Option<(u64, Option<crate::lifecycle::Resta
         clear_runtime(&mut rt);
         captured
     };
-    let cleanup = cleanup_network(state);
+    let cleanup = cleanup_network(state, true);
     state.push_log("warning", format!("内核进程退出 code={code}"));
     let mut rt = state.runtime.lock().unwrap();
     if let Err(error) = cleanup {
@@ -895,16 +1056,18 @@ async fn request_session(state: &AppState, session: &crate::lifecycle::Controlle
     method: reqwest::Method, path: &str, body: Option<serde_json::Value>, timeout: std::time::Duration,
 ) -> Result<serde_json::Value, String> {
     ensure_session(state, session)?;
-    let client = reqwest::Client::builder().timeout(timeout).no_proxy()
-        .redirect(reqwest::redirect::Policy::none()).build().map_err(|e| e.to_string())?;
-    let mut request = client.request(method, session.url(path));
+    let expect_empty = body.is_some() || method == reqwest::Method::DELETE;
+    let client = local_http_client()?;
+    let mut request = client.request(method, session.url(path)).timeout(timeout);
     if !session.secret.is_empty() { request = request.bearer_auth(&session.secret); }
     if let Some(body) = &body { request = request.json(body); }
     let operation = async {
         ensure_session(state, session)?;
         let response = request.send().await.map_err(|e| format!("连接内核失败: {e}"))?;
         if !response.status().is_success() { return Err(format!("内核返回 {}", response.status())); }
-        if body.is_some() { return Ok(serde_json::Value::Null); }
+        if expect_empty || response.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(serde_json::Value::Null);
+        }
         response.json::<serde_json::Value>().await.map_err(|e| e.to_string())
     };
     tokio::select! {
@@ -987,9 +1150,26 @@ fn commit_selection(app: &AppHandle, state: &AppState, wanted: crate::model::Set
     Ok(())
 }
 
+/// Android 上切到当前未运行的 Otter 节点(死端口 1)时必须重启内核与 Otter JNI 实例。
+fn needs_android_otter_restart(
+    is_android: bool,
+    otter_link_for_target: Option<&str>,
+    running_otter_links: &[(String, u16)],
+) -> bool {
+    if !is_android {
+        return false;
+    }
+    let Some(target_link) = otter_link_for_target else {
+        return false;
+    };
+    !running_otter_links
+        .iter()
+        .any(|(link, port)| link == target_link && *port > 1)
+}
+
 pub async fn select_proxy(app: &AppHandle, state: &AppState, group: &str, name: &str) -> Result<(), String> {
     let _selection = PROXY_SELECTION.lock().await;
-    let (old, wanted, profiles, session) = {
+    let (old, wanted, profiles, session, android_otter_restart) = {
         let _mutation = state.mutation.lock().unwrap();
         let old = state.settings();
         let profiles = state.profiles.lock().unwrap().clone();
@@ -1003,8 +1183,64 @@ pub async fn select_proxy(app: &AppHandle, state: &AppState, group: &str, name: 
         }
         // A running controller error never silently becomes an offline selection.
         let session = controller_session(state)?;
-        (old, wanted, profiles, session)
+        let android_otter_restart = if cfg!(target_os = "android") && group == "节点选择" {
+            let target_link = profiles
+                .iter()
+                .find(|p| p.id == old.active_profile)
+                .and_then(|profile| crate::proxy::profile_inputs(profile).ok())
+                .and_then(|(nodes, clash, otter_links)| {
+                    crate::proxy::otter_link_for_proxy_name(&nodes, &clash, &otter_links, name)
+                });
+            let running_links = crate::otter::socks_by_link(state);
+            needs_android_otter_restart(true, target_link.as_deref(), &running_links)
+        } else {
+            false
+        };
+        (old, wanted, profiles, session, android_otter_restart)
     };
+    if android_otter_restart {
+        let app_handle = app.clone();
+        return tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let st = app_handle.state::<AppState>();
+            let _mutation = st.mutation.lock().unwrap();
+            ensure_session(&st, &session)?;
+            if st.settings().revision != old.revision {
+                return Err("配置已被其他操作更新，请刷新后重新选择".into());
+            }
+            let prepared = prepare_configuration_for_generation(&st, &wanted, &profiles, session.generation)?;
+            let applied_generation = prepared_result_generation(&prepared);
+            let result = crate::storage::commit_change(
+                || {
+                    restart_prepared(&app_handle, &st, prepared)?;
+                    Ok(())
+                },
+                || st.persist_document(&wanted, &profiles),
+                |failure| {
+                    let cancelled = is_cancelled_error(failure)
+                        || st.generation.load(std::sync::atomic::Ordering::SeqCst) != applied_generation;
+                    if !cancelled {
+                        if let Err(e) = rollback_with_settings(&app_handle, &st, &old, applied_generation) {
+                            if !is_cancelled_error(&e) {
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            if let Err(error) = result {
+                st.push_log("error", error.clone());
+                let _ = app_handle.emit("core://settings", old);
+                let _ = app_handle.emit("core://status", status_of(&st));
+                return Err(error);
+            }
+            *st.settings.lock().unwrap() = wanted.clone();
+            let _ = app_handle.emit("core://settings", wanted);
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("切换 Otter 节点任务中断: {e}"))?;
+    }
     let path = format!("/proxies/{}", urlencode(group));
     let timeout = std::time::Duration::from_secs(5);
     let before = request_session(state, &session, reqwest::Method::GET, &path, None, timeout).await?;
@@ -1058,7 +1294,7 @@ pub(crate) fn urlencode(s: &str) -> String {
 
 pub async fn connections(state: &AppState) -> Result<Vec<Connection>, String> {
     let (session, v) = ctl(state, "/connections").await?;
-    let arr = v.get("connections").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+    let arr = v.get("connections").and_then(|c| c.as_array()).map(Vec::as_slice).unwrap_or(&[]);
     let out = arr
         .iter()
         .map(|c| {
@@ -1070,12 +1306,17 @@ pub async fn connections(state: &AppState) -> Result<Vec<Connection>, String> {
                 .or_else(|| meta.and_then(|m| m.get("destinationIP")).and_then(|i| i.as_str()))
                 .unwrap_or("?")
                 .to_string();
-            let chains = c.get("chains").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-            let chain = chains
-                .iter()
-                .filter_map(|x| x.as_str())
-                .collect::<Vec<_>>()
-                .join(" → ");
+            let chain = c
+                .get("chains")
+                .and_then(|x| x.as_array())
+                .map(|chains| {
+                    chains
+                        .iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" → ")
+                })
+                .unwrap_or_default();
             Connection {
                 id: c.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                 host,
@@ -1096,9 +1337,42 @@ pub async fn connections(state: &AppState) -> Result<Vec<Connection>, String> {
     Ok(out)
 }
 
+pub async fn close_connection(state: &AppState, id: &str) -> Result<(), String> {
+    let id = id.trim();
+    if id.is_empty() || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("连接 ID 无效".into());
+    }
+    let session = controller_session(state)?;
+    let path = format!("/connections/{}", urlencode(id));
+    request_session(
+        state,
+        &session,
+        reqwest::Method::DELETE,
+        &path,
+        None,
+        std::time::Duration::from_secs(5),
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn close_all_connections(state: &AppState) -> Result<(), String> {
+    let session = controller_session(state)?;
+    request_session(
+        state,
+        &session,
+        reqwest::Method::DELETE,
+        "/connections",
+        None,
+        std::time::Duration::from_secs(5),
+    )
+    .await?;
+    Ok(())
+}
+
 pub async fn rules(state: &AppState) -> Result<Vec<String>, String> {
     let (session, v) = ctl(state, "/rules").await?;
-    let arr = v.get("rules").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+    let arr = v.get("rules").and_then(|r| r.as_array()).map(Vec::as_slice).unwrap_or(&[]);
     let out = arr
         .iter()
         .map(|r| {
@@ -1112,11 +1386,25 @@ pub async fn rules(state: &AppState) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn parse_connections_totals(v: &serde_json::Value) -> (u64, u64, u64) {
+    let arr = v.get("connections").and_then(|c| c.as_array());
+    let count = arr.map(|a| a.len() as u64).unwrap_or(0);
+    let open_up = || -> u64 {
+        arr.map(|a| a.iter().filter_map(|c| c.get("upload").and_then(|x| x.as_u64())).sum())
+            .unwrap_or(0)
+    };
+    let open_down = || -> u64 {
+        arr.map(|a| a.iter().filter_map(|c| c.get("download").and_then(|x| x.as_u64())).sum())
+            .unwrap_or(0)
+    };
+    let up = v.get("uploadTotal").and_then(|x| x.as_u64()).unwrap_or_else(open_up);
+    let down = v.get("downloadTotal").and_then(|x| x.as_u64()).unwrap_or_else(open_down);
+    (count, up, down)
+}
+
 pub async fn snapshot(state: &AppState) -> Snapshot {
-    let Ok(session) = controller_session(state) else { return Snapshot::default() };
-    let Ok(list) = connections(state).await else { return Snapshot::default() };
-    let up: u64 = list.iter().map(|connection| connection.up).sum();
-    let down: u64 = list.iter().map(|connection| connection.down).sum();
+    let Ok((session, value)) = ctl(state, "/connections").await else { return Snapshot::default() };
+    let (conn_count, up, down) = parse_connections_totals(&value);
     let mut snap = {
         let mut rt = state.runtime.lock().unwrap();
         if !session_matches(state, &rt, &session) { return Snapshot::default(); }
@@ -1131,7 +1419,7 @@ pub async fn snapshot(state: &AppState) -> Snapshot {
         rt.down_total = down;
         Snapshot {
             started_at: rt.started_ts,
-            conn_count: list.len() as u64,
+            conn_count,
             up_total: up,
             down_total: down,
             up_speed: rt.up_speed,
@@ -1144,28 +1432,409 @@ pub async fn snapshot(state: &AppState) -> Snapshot {
     snap
 }
 
-#[cfg(windows)]
 fn core_mem_bytes(state: &AppState) -> u64 {
-    let pid = state.runtime.lock().unwrap().pid;
-    let Some(pid) = pid else { return 0 };
-    let out = Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-        .output();
-    let Ok(out) = out else { return 0 };
-    let text = String::from_utf8_lossy(&out.stdout);
-    // 形如 "mihomo.exe","12345","Console","1","26,272 K"
-    for field in text.split(',') {
-        let f = field.trim().trim_matches('"').replace(" K", "").replace([' ', ','], "");
-        if let Ok(kb) = f.parse::<u64>() {
-            if kb > 200 {
-                return kb * 1024;
+    let Some(pid) = state.runtime.lock().unwrap().pid else { return 0 };
+    process_mem_bytes(pid)
+}
+
+#[cfg(windows)]
+fn process_mem_bytes(pid: u32) -> u64 {
+    use std::ffi::c_void;
+    if pid == 0 {
+        return 0;
+    }
+    type Handle = *mut c_void;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn K32GetProcessMemoryInfo(
+            process: Handle,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    struct ProcessHandle(Handle);
+    impl Drop for ProcessHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return 0;
+    }
+    let handle = ProcessHandle(handle);
+    let mut counters: ProcessMemoryCounters = unsafe { std::mem::zeroed() };
+    let cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+    counters.cb = cb;
+    let ok = unsafe { K32GetProcessMemoryInfo(handle.0, &mut counters, cb) };
+    if ok == 0 {
+        0
+    } else {
+        counters.working_set_size as u64
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+fn parse_proc_status_vm_rss(text: &str) -> u64 {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                return kb.saturating_mul(1024);
             }
         }
     }
     0
 }
 
-#[cfg(not(windows))]
-fn core_mem_bytes(_state: &AppState) -> u64 {
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn process_mem_bytes(pid: u32) -> u64 {
+    if pid == 0 {
+        return 0;
+    }
+    let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return 0;
+    };
+    parse_proc_status_vm_rss(&text)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+fn process_mem_bytes(_pid: u32) -> u64 {
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_process_mem_bytes_queries_live_process_without_spawning() {
+        let mem = process_mem_bytes(std::process::id());
+        assert!(mem > 0, "expected current process working set > 0, got {mem}");
+        assert_eq!(process_mem_bytes(0), 0);
+        assert_eq!(process_mem_bytes(u32::MAX), 0);
+    }
+
+    #[test]
+    fn linux_proc_status_vm_rss_is_parsed_into_bytes() {
+        let status = "Name:\tmihomo\nState:\tS (sleeping)\nVmPeak:\t  123456 kB\nVmRSS:\t   26272 kB\nThreads:\t12\n";
+        assert_eq!(parse_proc_status_vm_rss(status), 26272 * 1024);
+        assert_eq!(parse_proc_status_vm_rss("Name:\tmihomo\n"), 0);
+    }
+
+    #[test]
+    fn connections_totals_prefer_cumulative_counters_over_open_sum() {
+        let payload = serde_json::json!({
+            "uploadTotal": 5000,
+            "downloadTotal": 12000,
+            "connections": [
+                {"upload": 100, "download": 200}
+            ]
+        });
+        assert_eq!(parse_connections_totals(&payload), (1, 5000, 12000));
+
+        let fallback = serde_json::json!({
+            "connections": [
+                {"upload": 100, "download": 200},
+                {"upload": 50, "download": 300}
+            ]
+        });
+        assert_eq!(parse_connections_totals(&fallback), (2, 150, 500));
+    }
+
+    #[test]
+    fn otter_ports_match_by_link_for_duplicate_fragments_and_android_subset() {
+        let links = vec![
+            "otter://first".to_string(),
+            "otter://second".to_string(),
+            "otter://a#HK".to_string(),
+            "otter://b#HK".to_string(),
+        ];
+        // Android only started index 1 ("otter://second"): index 0 must stay dead port 1.
+        let android_mapped = map_otter_ports_by_link(&links[..2], &[("otter://second".into(), 17800)]);
+        assert_eq!(android_mapped, vec![("Otter".into(), 1), ("Otter 2".into(), 17800)]);
+
+        // Desktop started two links with identical `#HK` fragment: each gets its own port.
+        let desktop_mapped = map_otter_ports_by_link(
+            &links[2..],
+            &[("otter://a#HK".into(), 17800), ("otter://b#HK".into(), 17801)],
+        );
+        assert_eq!(desktop_mapped, vec![("HK-otter".into(), 17800), ("HK-otter".into(), 17801)]);
+    }
+
+    #[test]
+    fn android_otter_switch_restarts_only_for_inactive_otter_nodes() {
+        let running = vec![("otter://a#HK".to_string(), 17800)];
+        assert!(!needs_android_otter_restart(false, Some("otter://b#US"), &running));
+        assert!(!needs_android_otter_restart(true, None, &running));
+        assert!(!needs_android_otter_restart(true, Some("otter://a#HK"), &running));
+        assert!(needs_android_otter_restart(true, Some("otter://b#US"), &running));
+        assert!(needs_android_otter_restart(true, Some("otter://a#HK"), &[("otter://a#HK".into(), 1)]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn confirm_tun_startup_never_panics_when_called_inside_tokio_runtime() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                if i == 0 {
+                    let body = r#"{"tun":{"enable":true},"mixed-port":7890}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+        });
+        confirm_tun_startup(port, 7890, "secret", "silent", "info").unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn confirm_tun_startup_never_panics_when_called_inside_spawn_blocking() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"tun":{"enable":true},"mixed-port":7890}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        tokio::task::spawn_blocking(move || {
+            confirm_tun_startup(port, 7890, "secret", "info", "info")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_connection_and_close_all_send_delete_and_handle_204() {
+        use std::collections::VecDeque;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{atomic::AtomicU64, Mutex};
+
+        let dir = std::env::temp_dir().join(format!("otto-close-conn-{}", std::process::id()));
+        let state = AppState {
+            dir: dir.clone(),
+            work: dir,
+            mutation: Mutex::new(()),
+            lifecycle: Mutex::new(()),
+            generation: AtomicU64::new(3),
+            settings: Mutex::new(crate::model::Settings::default()),
+            logs: Mutex::new(VecDeque::new()),
+            runtime: Mutex::new(crate::state::Runtime::default()),
+            profiles: Mutex::new(Vec::new()),
+            otter: Mutex::new(crate::state::OtterRuntime::default()),
+        };
+
+        // Invalid ID and stopped core must be rejected explicitly.
+        assert!(close_connection(&state, "").await.is_err());
+        assert!(close_connection(&state, "bad\nid").await.is_err());
+        assert!(close_connection(&state, "abc-123").await.is_err());
+        assert!(close_all_connections(&state).await.is_err());
+
+        // Spawn a harmless sleeping child so controller_session considers the core alive.
+        #[cfg(windows)]
+        let child = {
+            use std::os::windows::process::CommandExt;
+            Command::new("powershell")
+                .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .unwrap()
+        };
+        #[cfg(not(windows))]
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        {
+            let mut rt = state.runtime.lock().unwrap();
+            rt.pid = Some(child.id());
+            rt.child = Some(child);
+            rt.generation = 3;
+            rt.ctl_port = port;
+            rt.ctl_secret = "tok-close".into();
+        }
+
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                seen.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+            seen
+        });
+
+        close_connection(&state, "conn/1#a").await.unwrap();
+        close_all_connections(&state).await.unwrap();
+
+        if let Some(mut child) = state.runtime.lock().unwrap().child.take() {
+            let _ = terminate_child(&mut child);
+        }
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("DELETE /connections/conn%2F1%23a HTTP/"), "{}", requests[0]);
+        assert!(requests[0].to_ascii_lowercase().contains("authorization: bearer tok-close"), "{}", requests[0]);
+        assert!(requests[1].starts_with("DELETE /connections HTTP/"), "{}", requests[1]);
+        assert!(requests[1].to_ascii_lowercase().contains("authorization: bearer tok-close"), "{}", requests[1]);
+    }
+
+    #[test]
+    fn hot_patch_config_patches_controller_and_updates_disk_yaml_in_place() {
+        use std::collections::VecDeque;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicU64;
+        use std::sync::Mutex;
+
+        let dir = std::env::temp_dir().join(format!(
+            "otto-hotpatch-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.yaml");
+        std::fs::write(
+            &cfg_path,
+            "mixed-port: 7890\nmode: rule\nlog-level: info\n",
+        )
+        .unwrap();
+
+        #[cfg(windows)]
+        let child = {
+            use std::os::windows::process::CommandExt;
+            Command::new("powershell")
+                .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .unwrap()
+        };
+        #[cfg(not(windows))]
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = AppState {
+            dir: dir.clone(),
+            work: dir.clone(),
+            mutation: Mutex::new(()),
+            lifecycle: Mutex::new(()),
+            generation: AtomicU64::new(5),
+            settings: Mutex::new(crate::model::Settings::default()),
+            logs: Mutex::new(VecDeque::new()),
+            runtime: Mutex::new(crate::state::Runtime {
+                pid: Some(child.id()),
+                child: Some(child),
+                generation: 5,
+                ctl_port: port,
+                ctl_secret: "tok-hot".into(),
+                ..Default::default()
+            }),
+            profiles: Mutex::new(Vec::new()),
+            otter: Mutex::new(crate::state::OtterRuntime::default()),
+        };
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = stream.write_all(
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            req
+        });
+
+        let wanted = crate::model::Settings {
+            mode: "global".into(),
+            log_level: "debug".into(),
+            ..Default::default()
+        };
+        hot_patch_config(&state, &wanted, 5).unwrap();
+
+        if let Some(mut child) = state.runtime.lock().unwrap().child.take() {
+            let _ = terminate_child(&mut child);
+        }
+        let req = server.join().unwrap();
+        assert!(req.starts_with("PATCH /configs HTTP/"), "{req}");
+        assert!(req.to_ascii_lowercase().contains("authorization: bearer tok-hot"), "{req}");
+        assert!(req.contains("\"mode\":\"global\""), "{req}");
+        assert!(req.contains("\"log-level\":\"debug\""), "{req}");
+
+        let updated: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(updated["mixed-port"].as_u64(), Some(7890));
+        assert_eq!(updated["mode"].as_str(), Some("global"));
+        assert_eq!(updated["log-level"].as_str(), Some("debug"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -92,15 +92,21 @@ describe("controller node lists", () => {
     expect(api.coreStart).not.toHaveBeenCalled();
   });
 
-  it("keeps automatic-group members read-only but allows the real selector", async () => {
+  it("never renders read-only automatic-group rows as selectable items and allows the real selector", async () => {
     const user = userEvent.setup();
-    vi.mocked(api.proxies).mockResolvedValue([{ ...live, group: "自动选择", selectable: false }, { ...live, selectable: true }]);
+    vi.mocked(api.proxies).mockResolvedValue([
+      { ...live, group: "自动选择", selectable: false },
+      { ...live, name: "自动选择", kind: "URLTest", selected: false, selectable: true },
+      { ...live, selectable: true },
+    ]);
     render(<Proxies />);
-    const auto = await screen.findByRole("button", { name: "选择节点 live-controller-name（自动选择）" });
-    expect((auto as HTMLButtonElement).disabled).toBe(true);
-    await user.click(auto);
-    expect(api.proxySelect).not.toHaveBeenCalled();
-    expect((screen.getByRole("button", { name: "选择节点 live-controller-name（节点选择）" }) as HTMLButtonElement).disabled).toBe(false);
+    const manualRow = await screen.findByRole("button", { name: "选择节点 live-controller-name（节点选择）" });
+    expect(screen.queryByRole("button", { name: "选择节点 live-controller-name（自动选择）" })).toBeNull();
+    expect((manualRow as HTMLButtonElement).disabled).toBe(false);
+    const autoCard = screen.getByRole("button", { name: /^自动/ });
+    expect(within(autoCard).getByText("live-controller-name")).toBeTruthy();
+    await user.click(autoCard);
+    expect(api.proxySelect).toHaveBeenCalledWith("节点选择", "自动选择");
   });
 
   it("explains that importing is not enough when no profile is enabled", async () => {
@@ -201,7 +207,8 @@ describe("latency request ownership", () => {
     await user.click(screen.getByRole("button", { name: "延迟测试" }));
     await screen.findByText("42ms");
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(within(screen.getByRole("button", { name: "选择节点 自动选择（节点选择）" })).getByText("—")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "选择节点 自动选择（节点选择）" })).toBeNull();
+    expect(screen.getByRole("button", { name: /^自动/ })).toBeTruthy();
     expect(within(screen.getByRole("button", { name: "选择节点 DIRECT（节点选择）" })).getByText("—")).toBeTruthy();
   });
 
@@ -212,7 +219,7 @@ describe("latency request ownership", () => {
       { ...live, name: "丢弃", kind: "reject-drop" },
     ]);
     render(<Proxies />);
-    await screen.findByRole("button", { name: /选择节点 自动选择/ });
+    await screen.findByRole("button", { name: /^自动/ });
     expect((screen.getByRole("button", { name: "延迟测试" }) as HTMLButtonElement).disabled).toBe(true);
     expect(api.proxyDelay).not.toHaveBeenCalled();
   });
@@ -248,6 +255,42 @@ describe("latency request ownership", () => {
     expect(api.coreRestart).not.toHaveBeenCalled();
     expect(api.sysProxy).not.toHaveBeenCalled();
     expect(api.settingsSet).not.toHaveBeenCalled();
+  });
+
+  it("tests the best leaf offline when Home is in default Auto mode while the core is stopped", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.nodes).mockResolvedValue([
+      { name: "自动选择", group: "节点选择", kind: "URLTest", delay: null, selected: true, selectable: true },
+      { name: "HK-Slow", group: "节点选择", kind: "vless", delay: null, selected: false, selectable: true },
+      { name: "JP-Fast", group: "节点选择", kind: "trojan", delay: null, selected: false, selectable: true },
+      { name: "DIRECT", group: "节点选择", kind: "Direct", delay: null, selected: false, selectable: true },
+    ]);
+    vi.mocked(api.proxyDelay).mockResolvedValue([
+      { name: "HK-Slow", group: "节点选择", kind: "vless", delay: 118, selected: false },
+      { name: "JP-Fast", group: "节点选择", kind: "trojan", delay: 31, selected: false },
+    ]);
+    render(<Home status={{ ...status, running: false }} mode="rule" onMode={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "重新检测" }));
+    await screen.findByText("31 ms");
+    expect(screen.getByText("自动选择 · JP-Fast")).toBeTruthy();
+    expect(api.proxyDelay).toHaveBeenCalledWith("节点选择");
+  });
+
+  it("tests testable leaves on Home even when a freshly reloaded running URLTest group has no selected leaf yet", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.proxies).mockResolvedValue([
+      { name: "自动选择", group: "节点选择", kind: "URLTest", delay: null, selected: true, selectable: true },
+      { name: "Fresh-SG", group: "自动选择", kind: "VLESS", delay: null, selected: false, selectable: false },
+      { name: "Fresh-SG", group: "节点选择", kind: "VLESS", delay: null, selected: false, selectable: true },
+    ]);
+    vi.mocked(api.proxyDelay).mockResolvedValue([
+      { name: "Fresh-SG", group: "自动选择", kind: "VLESS", delay: 37, selected: false },
+    ]);
+    render(<Home status={status} mode="rule" onMode={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "重新检测" }));
+    await screen.findByText("37 ms");
+    expect(screen.getByText("自动选择 · Fresh-SG")).toBeTruthy();
+    expect(api.proxyDelay).toHaveBeenCalledWith("自动选择");
   });
 
   it.each(["URLTest", "url-test", "LOAD-BALANCE", "Relay"])("resolves the selected %s group to the actual leaf tested by Home", async (kind) => {
@@ -328,5 +371,72 @@ describe("controller read-only pages", () => {
     await user.click(screen.getByRole("button", { name: "刷新规则" }));
     await screen.findByText("MATCH,节点选择");
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows clean empty states without controller errors when core is stopped", () => {
+    render(<>
+      <Connections running={false} />
+      <Rules running={false} />
+    </>);
+    expect(screen.getByText("内核未运行，启动内核后可查看活动连接")).toBeTruthy();
+    expect(screen.getByText("内核未运行或暂无规则")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(api.connections).not.toHaveBeenCalled();
+    expect(api.rules).not.toHaveBeenCalled();
+    expect((screen.getByRole("button", { name: "刷新规则" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("closes a single connection and closes all connections via controller IPC", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.connections)
+      .mockResolvedValueOnce([
+        { id: "c1", host: "one.example", rule: "MATCH", chain: "Alpha", up: 10, down: 20, start: 1 },
+        { id: "c2", host: "two.example", rule: "MATCH", chain: "Alpha", up: 30, down: 40, start: 2 },
+      ])
+      .mockResolvedValueOnce([
+        { id: "c2", host: "two.example", rule: "MATCH", chain: "Alpha", up: 30, down: 40, start: 2 },
+      ])
+      .mockResolvedValueOnce([]);
+    vi.mocked(api.connectionClose).mockResolvedValue(undefined);
+    vi.mocked(api.connectionsCloseAll).mockResolvedValue(undefined);
+
+    render(<Connections running />);
+    await screen.findByText("one.example");
+    await user.click(screen.getByRole("button", { name: "断开连接 one.example" }));
+    expect(api.connectionClose).toHaveBeenCalledWith("c1");
+    await waitFor(() => expect(screen.queryByText("one.example")).toBeNull());
+    expect(screen.getByText("two.example")).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: "全部断开" }));
+    expect(api.connectionsCloseAll).toHaveBeenCalledTimes(1);
+    await screen.findByText("暂无活动连接");
+  });
+
+  it("pauses Connections polling while document is hidden and caps rendered DOM rows at 300", async () => {
+    vi.useFakeTimers();
+    const many = Array.from({ length: 305 }, (_, i) => ({
+      id: "c" + i,
+      host: `host-${i}.example`,
+      rule: "MATCH",
+      chain: "Alpha",
+      up: 1,
+      down: 2,
+      start: 1,
+    }));
+    vi.mocked(api.connections).mockResolvedValue(many);
+    render(<Connections running />);
+    await act(async () => {});
+    expect(api.connections).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("仅显示前 300 / 305 条，请使用搜索缩小范围")).toBeTruthy();
+
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
+    expect(api.connections).toHaveBeenCalledTimes(1);
+
+    Object.defineProperty(document, "hidden", { configurable: true, value: false });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await act(async () => {});
+    expect(api.connections).toHaveBeenCalledTimes(2);
   });
 });

@@ -10,18 +10,19 @@ Var OttoInstallDirInitialized
 Var OttoPreviousDir
 Var OttoMigrationExitCode
 Var OttoUninstallFailed
+Var OttoPreviousUninstallSilent
 
 ; Only application/core processes belonging to this installation may be stopped.
 ; An in-place uninstaller is in the same directory, so never kill by path alone.
 !define OTTO_PROCESS_HELPER "${__FILEDIR__}\stop-processes.ps1"
-!macro OttoStopRunningAppBody
+!macro OttoStopRunningAppBody InstallRoot
   Push $0
   Push $1
-  ${If} $INSTDIR != ""
+  ${If} "${InstallRoot}" != ""
     InitPluginsDir
     File /oname=$PLUGINSDIR\otto-stop-processes.ps1 "${OTTO_PROCESS_HELPER}"
     System::Call 'kernel32::GetCurrentProcessId() i .r0'
-    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\otto-stop-processes.ps1" -InstallDir "$INSTDIR" -CallerPid $0'
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\otto-stop-processes.ps1" -InstallDir "${InstallRoot}" -CallerPid $0'
     Pop $0
     Pop $1
     ${If} $0 != 0
@@ -36,12 +37,16 @@ Var OttoUninstallFailed
 !macroend
 
 Function OttoStopRunningApp
-  !insertmacro OttoStopRunningAppBody
+  !insertmacro OttoStopRunningAppBody "$INSTDIR"
+FunctionEnd
+
+Function OttoStopPreviousApp
+  !insertmacro OttoStopRunningAppBody "$OttoPreviousDir"
 FunctionEnd
 
 ; 卸载器只能调用 un. 前缀的函数，逻辑与安装侧共用同一个宏。
 Function un.OttoStopRunningApp
-  !insertmacro OttoStopRunningAppBody
+  !insertmacro OttoStopRunningAppBody "$INSTDIR"
 FunctionEnd
 
 ; Tauri includes this file before it declares its variables/constants. Define
@@ -62,6 +67,7 @@ FunctionEnd
 Function OttoRunPreviousUninstaller
   StrCpy $OttoMigrationExitCode -1
   StrCpy $OttoUninstallFailed 0
+  StrCpy $OttoPreviousUninstallSilent 1
   ; Legacy cleanup would also terminate a setup EXE launched inside that path.
   Push $0
   Push $1
@@ -84,6 +90,9 @@ Function OttoRunPreviousUninstaller
     SetErrors
     Return
   ${EndIf}
+  ; Recheck immediately before uninstall, including when /D= selects a new path.
+  ; GUI initialization may have run much earlier and targeted another directory.
+  Call OttoStopPreviousApp
   InitPluginsDir
   ClearErrors
   CopyFiles /SILENT "$OttoPreviousDir\uninstall.exe" "$PLUGINSDIR\otto-previous-uninstall.exe"

@@ -68,29 +68,62 @@ pub fn startup_log_level(requested: &str, tun_required: bool) -> &str {
 pub struct StartupReadiness {
     tun_required: bool,
     tun_ready: bool,
+    api_ready: bool,
     failure: Option<String>,
+    fatal_line: Option<String>,
 }
 
 impl StartupReadiness {
     pub fn new(tun_required: bool) -> Self {
-        Self { tun_required, tun_ready: false, failure: None }
+        Self {
+            tun_required,
+            tun_ready: false,
+            api_ready: false,
+            failure: None,
+            fatal_line: None,
+        }
     }
 
     /// Consume only this spawned child's output, never the shared history or another core.
     pub fn observe(&mut self, line: &str) {
-        if !self.tun_required { return; }
+        if line.contains("level=fatal") || (line.contains("level=error") && self.fatal_line.is_none()) {
+            self.fatal_line = Some(line.trim().to_string());
+        }
+        if line.contains("RESTful API listening at:") {
+            self.api_ready = true;
+        }
+        if !self.tun_required {
+            return;
+        }
         if let Some((_, detail)) = line.split_once("Start TUN listening error:") {
             if self.failure.is_none() {
-                self.failure = Some(format!("TUN 启动失败: {}。请检查管理员权限、虚拟网卡驱动及其他 VPN 占用", detail.trim()));
+                self.failure = Some(format!(
+                    "TUN 启动失败: {}。请检查管理员权限、虚拟网卡驱动及其他 VPN 占用",
+                    detail.trim()
+                ));
             }
         } else if line.contains("[TUN] Tun adapter listening at:") {
             self.tun_ready = true;
         }
     }
 
+    pub fn last_error(&self) -> Option<String> {
+        self.fatal_line.clone()
+    }
+
     pub fn check(&self, elapsed: Duration) -> Result<bool, String> {
-        if let Some(error) = &self.failure { return Err(error.clone()); }
-        if elapsed >= STARTUP_SETTLE && (!self.tun_required || self.tun_ready) { return Ok(true); }
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        if !self.tun_required {
+            if self.api_ready || elapsed >= STARTUP_SETTLE {
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if self.tun_ready && (self.api_ready || elapsed >= STARTUP_SETTLE) {
+            return Ok(true);
+        }
         if elapsed >= STARTUP_TIMEOUT {
             return Err("TUN 启动超时：15 秒内未确认虚拟网卡就绪；内核进程存活不代表 TUN 已启动。请查看日志中的网卡、权限或驱动错误".into());
         }
@@ -155,6 +188,31 @@ mod tests {
         startup.observe("Start TUN listening error: unrelated stale output");
         assert!(!startup.check(Duration::ZERO).unwrap());
         assert!(startup.check(STARTUP_SETTLE).unwrap());
+    }
+
+    #[test]
+    fn non_tun_start_becomes_ready_immediately_on_api_listener() {
+        let mut startup = StartupReadiness::new(false);
+        startup.observe(r#"level=info msg="RESTful API listening at: 127.0.0.1:9090""#);
+        assert!(startup.check(Duration::ZERO).unwrap());
+    }
+
+    #[test]
+    fn tun_start_becomes_ready_immediately_when_both_tun_and_api_listen() {
+        let mut startup = StartupReadiness::new(true);
+        startup.observe(r#"level=info msg="RESTful API listening at: 127.0.0.1:9090""#);
+        assert!(!startup.check(Duration::ZERO).unwrap());
+        startup.observe(r#"level=info msg="[TUN] Tun adapter listening at: OTTO([198.18.0.1/30], mtu: 9000)""#);
+        assert!(startup.check(Duration::ZERO).unwrap());
+    }
+
+    #[test]
+    fn startup_readiness_captures_last_fatal_line() {
+        let mut startup = StartupReadiness::new(false);
+        startup.observe(r#"level=error msg="minor warning""#);
+        assert!(startup.last_error().unwrap().contains("minor warning"));
+        startup.observe(r#"level=fatal msg="Parse config error: invalid yaml""#);
+        assert!(startup.last_error().unwrap().contains("Parse config error"));
     }
 
     #[test]

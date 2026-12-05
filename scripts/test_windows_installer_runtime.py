@@ -26,7 +26,33 @@ import uuid
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 HOOK = REPOSITORY / "src-tauri/windows/installer-hooks.nsh"
+INSTALLER = REPOSITORY / "src-tauri/windows/installer.nsi"
 REINSTALL = REPOSITORY / "src-tauri/windows/reinstall.nsh"
+
+
+def process_exit_time(process):
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    creation = wintypes.FILETIME()
+    exit_time = wintypes.FILETIME()
+    kernel_time = wintypes.FILETIME()
+    user_time = wintypes.FILETIME()
+    if not kernel.GetProcessTimes(
+        wintypes.HANDLE(process._handle),
+        ctypes.byref(creation),
+        ctypes.byref(exit_time),
+        ctypes.byref(kernel_time),
+        ctypes.byref(user_time),
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return (exit_time.dwHighDateTime << 32) | exit_time.dwLowDateTime
 
 
 def nsis_literal(value):
@@ -187,7 +213,8 @@ SectionEnd
 
     @classmethod
     def compile_source(cls, source, text):
-        source.write_text(text, encoding="utf-8")
+        # makensis otherwise guesses the local ANSI code page for non-ASCII source.
+        source.write_text(text, encoding="utf-8-sig")
         result = subprocess.run(
             [str(cls.compiler), "/V2", "/NOCD", str(source)],
             capture_output=True, text=True, errors="replace", timeout=60)
@@ -633,6 +660,373 @@ SectionEnd
 '''.replace("@OLD@", nsis_literal(self.old)).replace("@RESULT@", nsis_literal(self.results))
         self.run_fixture(self.adapter(body), "/S")
         self.assertEqual(dict(self.read_ini()["result"]), {"error": "1", "exit": "-1", "launch_failed": "1"})
+
+    def test_installer_template_uninstall_appdata_cleanup_and_update_guard(self):
+        template = INSTALLER.read_text(encoding="utf-8-sig")
+        self.assertEqual(template.count('RmDir /r "$APPDATA\\OTTO"'), 1)
+        block_match = re.search(
+            r"(?ms)^  \$\{If\} \$DeleteAppDataCheckboxState = 1\r?\n  \$\{AndIf\} \$UpdateMode <> 1\r?\n.*?^  \$\{EndIf\}",
+            template,
+        )
+        self.assertIsNotNone(block_match, "Delete app data block not found in installer.nsi")
+        block = block_match.group(0)
+        for expected in (
+            "SetShellVarContext current",
+            'RmDir /r "$APPDATA\\OTTO"',
+            'RmDir /r "$APPDATA\\${BUNDLEID}"',
+            'RmDir /r "$LOCALAPPDATA\\${BUNDLEID}"',
+        ):
+            self.assertIn(expected, block)
+
+        # Compile and run the exact extracted block against isolated fixture directories only.
+        isolated_block = block.replace("$APPDATA", "$TestAppData").replace("$LOCALAPPDATA", "$TestLocalAppData")
+        self.assertNotIn("$APPDATA", isolated_block)
+        self.assertNotIn("$LOCALAPPDATA", isolated_block)
+
+        uninit_fn = re.search(r"(?ms)^Function un\.onInit\r?\n.*?^FunctionEnd\b", template)
+        self.assertIsNotNone(uninit_fn, "Function un.onInit not found in installer.nsi")
+        uninit_match = re.search(
+            r"(?ms)^  \$\{GetOptions\} \$CMDLINE \"/UPDATE\" \$UpdateMode\r?\n.*?^  \$\{EndIf\}\r?\n\r?\n  ; Delete app data.*?\$\{EndIf\}",
+            uninit_fn.group(0),
+        )
+        self.assertIsNotNone(uninit_match, "un.onInit /UPDATE and /DELETEAPPDATA parsing not found")
+        uninit_options = uninit_match.group(0)
+
+        fake_appdata = self.root / "isolated-appdata"
+        fake_localappdata = self.root / "isolated-localappdata"
+        uninstaller = self.old / "appdata-uninstall.exe"
+        builder = self.root / "appdata-uninstall-builder.exe"
+        source = r'''
+Unicode true
+!include "FileFunc.nsh"
+!include "LogicLib.nsh"
+!define BUNDLEID "com.famintt.otto"
+!define MANUKEY "@REG@"
+!define MANUPRODUCTKEY "@REG@\Product"
+Var UpdateMode
+Var DeleteAppDataCheckboxState
+Var TestAppData
+Var TestLocalAppData
+Name "OTTO isolated appdata uninstall fixture"
+RequestExecutionLevel user
+SilentInstall silent
+SilentUnInstall silent
+OutFile "@OUT@"
+Function .onInit
+  Sleep 150
+  SetShellVarContext current
+  SetRegView 32
+FunctionEnd
+Function un.onInit
+  Sleep 150
+  SetShellVarContext current
+  SetRegView 32
+  StrCpy $UpdateMode 0
+  StrCpy $DeleteAppDataCheckboxState 0
+  StrCpy $TestAppData "@APPDATA@"
+  StrCpy $TestLocalAppData "@LOCALAPPDATA@"
+@UNINIT_OPTIONS@
+FunctionEnd
+Section
+  WriteUninstaller "@UNINSTALLER@"
+SectionEnd
+Section "Uninstall"
+@BLOCK@
+  SetErrorLevel 0
+SectionEnd
+'''
+        for key, value in {
+            "@REG@": nsis_literal(self.registry),
+            "@OUT@": nsis_literal(builder),
+            "@APPDATA@": nsis_literal(fake_appdata),
+            "@LOCALAPPDATA@": nsis_literal(fake_localappdata),
+            "@UNINSTALLER@": nsis_literal(uninstaller),
+            "@UNINIT_OPTIONS@": uninit_options,
+            "@BLOCK@": isolated_block,
+        }.items():
+            source = source.replace(key, value)
+        self.compile_source(self.root / "appdata-uninstall-builder.nsi", source)
+        self.run_fixture(builder, "/S")
+        self.assertTrue(uninstaller.is_file())
+
+        def seed_appdata():
+            for base in (fake_appdata, fake_localappdata):
+                if base.exists():
+                    shutil.rmtree(base)
+            (fake_appdata / "OTTO/work").mkdir(parents=True)
+            (fake_appdata / "OTTO/state.json").write_text('{"profiles":[]}', encoding="utf-8")
+            (fake_appdata / "OTTO/work/config.yaml").write_text("mixed-port: 7890\n", encoding="utf-8")
+            (fake_appdata / "com.famintt.otto").mkdir(parents=True)
+            (fake_appdata / "com.famintt.otto/marker.txt").write_text("bundle", encoding="utf-8")
+            (fake_appdata / "OtherApp").mkdir(parents=True)
+            (fake_appdata / "OtherApp/keep.txt").write_text("do not delete", encoding="utf-8")
+            (fake_localappdata / "com.famintt.otto").mkdir(parents=True)
+            (fake_localappdata / "com.famintt.otto/webview.txt").write_text("cache", encoding="utf-8")
+            (fake_localappdata / "OtherApp").mkdir(parents=True)
+            (fake_localappdata / "OtherApp/keep.txt").write_text("do not delete", encoding="utf-8")
+
+        # 1. /UPDATE must NEVER delete $APPDATA\OTTO even if /DELETEAPPDATA is also supplied.
+        seed_appdata()
+        self.run_fixture(uninstaller, "/S", "/UPDATE", "/DELETEAPPDATA", f"_?={self.old}")
+        self.assertTrue((fake_appdata / "OTTO/state.json").is_file())
+        self.assertTrue((fake_appdata / "OTTO/work/config.yaml").is_file())
+        self.assertTrue((fake_appdata / "com.famintt.otto/marker.txt").is_file())
+        self.assertTrue((fake_localappdata / "com.famintt.otto/webview.txt").is_file())
+
+        # 2. Normal uninstall without /DELETEAPPDATA must preserve all app data.
+        seed_appdata()
+        self.run_fixture(uninstaller, "/S", f"_?={self.old}")
+        self.assertTrue((fake_appdata / "OTTO/state.json").is_file())
+        self.assertTrue((fake_appdata / "com.famintt.otto/marker.txt").is_file())
+        self.assertTrue((fake_localappdata / "com.famintt.otto/webview.txt").is_file())
+
+        # 3. Full uninstall with /DELETEAPPDATA (and not /UPDATE) removes OTTO + bundle dirs only.
+        seed_appdata()
+        self.run_fixture(uninstaller, "/S", "/DELETEAPPDATA", f"_?={self.old}")
+        self.assertFalse((fake_appdata / "OTTO").exists())
+        self.assertFalse((fake_appdata / "com.famintt.otto").exists())
+        self.assertFalse((fake_localappdata / "com.famintt.otto").exists())
+        self.assertEqual((fake_appdata / "OtherApp/keep.txt").read_text(encoding="utf-8"), "do not delete")
+        self.assertEqual((fake_localappdata / "OtherApp/keep.txt").read_text(encoding="utf-8"), "do not delete")
+
+    def test_production_preuninstall_stops_otto_before_mihomo_and_otter(self):
+        uninstaller = self.preuninstall()
+        # Spawn in reverse order so OTTO.exe has a higher PID than mihomo.exe and otter-client.exe.
+        otter = self.start_sleeper(self.old / "cores", "otter-client.exe")
+        mihomo = self.start_sleeper(self.old / "cores", "mihomo.exe")
+        otto = self.start_sleeper(self.old, "OTTO.exe")
+        survivors = [
+            self.start_sleeper(self.root / "outside installation", "OTTO.exe"),
+            self.start_sleeper(self.old / "user files", "unrelated.exe"),
+        ]
+        self.run_fixture(uninstaller, "/S", f"_?={self.old}")
+        for target in (otto, mihomo, otter):
+            self.wait_for(lambda target=target: target.poll() is not None, f"owned PID {target.pid} survived")
+        for survivor in survivors:
+            self.assertIsNone(survivor.poll(), f"out-of-scope PID {survivor.pid} was stopped")
+        otto_exit = process_exit_time(otto)
+        mihomo_exit = process_exit_time(mihomo)
+        otter_exit = process_exit_time(otter)
+        self.assertLess(otto_exit, mihomo_exit, "OTTO.exe must be stopped before mihomo.exe")
+        self.assertLess(mihomo_exit, otter_exit, "mihomo.exe must be stopped before otter-client.exe")
+        self.assertEqual(self.read_ini()["result"]["after"], "1")
+
+    def test_production_preuninstall_stops_watchdog_otto_without_respawning_mihomo(self):
+        uninstaller = self.preuninstall()
+        trace = self.root / "watchdog-trace.ini"
+        child_exe = self.old / "mihomo.exe"
+        watchdog_exe = self.old / "OTTO.exe"
+        self.compile_source(self.root / "watchdog-child.nsi", r'''
+Unicode true
+Name "OTTO harmless watchdog child fixture"
+RequestExecutionLevel user
+SilentInstall silent
+OutFile "@OUT@"
+Function .onInit
+  Sleep 100
+FunctionEnd
+Section
+  WriteINIStr "@TRACE@" "child" "started" "1"
+  loop:
+    Sleep 200
+    Goto loop
+SectionEnd
+'''.replace("@OUT@", nsis_literal(child_exe)).replace("@TRACE@", nsis_literal(trace)))
+        self.compile_source(self.root / "watchdog-otto.nsi", r'''
+Unicode true
+Name "OTTO harmless watchdog parent fixture"
+RequestExecutionLevel user
+SilentInstall silent
+OutFile "@OUT@"
+Function .onInit
+  Sleep 100
+FunctionEnd
+Section
+  StrCpy $R0 0
+  watchdog_loop:
+    IntOp $R0 $R0 + 1
+    WriteINIStr "@TRACE@" "watchdog" "launches" "$R0"
+    ExecWait `"@CHILD@" /S`
+    WriteINIStr "@TRACE@" "watchdog" "respawned" "1"
+    Goto watchdog_loop
+SectionEnd
+'''.replace("@OUT@", nsis_literal(watchdog_exe))
+           .replace("@TRACE@", nsis_literal(trace))
+           .replace("@CHILD@", nsis_literal(child_exe)))
+        watchdog = self.spawn(watchdog_exe, "/S")
+        self.wait_for(
+            lambda: trace.is_file()
+            and self.read_ini(trace).get("watchdog", "launches", fallback="") == "1"
+            and self.read_ini(trace).get("child", "started", fallback="") == "1",
+            "watchdog OTTO.exe and child mihomo.exe did not start",
+        )
+        time.sleep(0.2)
+        self.run_fixture(uninstaller, "/S", f"_?={self.old}")
+        self.wait_for(lambda: watchdog.poll() is not None, "watchdog OTTO.exe survived")
+        parsed = self.read_ini(trace)
+        self.assertEqual(parsed["watchdog"]["launches"], "1")
+        self.assertNotIn("respawned", parsed["watchdog"], "OTTO.exe watchdog respawned mihomo.exe mid-cleanup")
+        self.assertEqual(self.read_ini()["result"]["after"], "1")
+
+    def test_actual_page_leave_reports_silent_previous_uninstall_exit_code_1(self):
+        builder = self.root / "failing-previous-builder.exe"
+        source = r'''
+Unicode true
+Name "OTTO failing silent previous uninstaller fixture"
+RequestExecutionLevel user
+SilentInstall silent
+SilentUnInstall silent
+OutFile "@OUT@"
+Function .onInit
+  Sleep 150
+  StrCpy $INSTDIR "@OLD@"
+FunctionEnd
+Function un.onInit
+  Sleep 150
+FunctionEnd
+Section
+  WriteUninstaller "$INSTDIR\uninstall.exe"
+SectionEnd
+Section "Uninstall"
+  SetErrorLevel 1
+  Abort
+SectionEnd
+'''.replace("@OUT@", nsis_literal(builder)).replace("@OLD@", nsis_literal(self.old))
+        self.compile_source(self.root / "failing-previous-builder.nsi", source)
+        self.run_fixture(builder, "/S")
+        (self.old / "OTTO.exe").write_text("previous main binary", encoding="utf-8")
+
+        destination = self.root / "chosen new install"
+        destination.mkdir()
+        body = r'''
+  StrCpy $INSTDIR "@DEST@"
+  StrCpy $WixUninstallKey ""
+  StrCpy $UpdateMode 0
+  StrCpy $VersionCompareResult 1
+  WriteRegStr SHCTX "${MANUPRODUCTKEY}" "" "@OLD@"
+  System::Call 'user32::CreateWindowExW(i 0, w "BUTTON", w "owned fixture radio", i 0x80000009, i 0, i 0, i 1, i 1, p 0, p 0, p 0, p 0) p .r0'
+  ${If} $0 == 0
+    SetErrorLevel 91
+    Quit
+  ${EndIf}
+  StrCpy $ReinstallFirstOption $0
+  SendMessage $ReinstallFirstOption ${BM_SETCHECK} 1 0
+  Call PageLeaveReinstall
+  System::Call 'user32::DestroyWindow(p $ReinstallFirstOption)'
+  WriteINIStr "@RESULT@" "result" "continued" "1"
+'''
+        for key, value in {
+            "@OLD@": nsis_literal(self.old),
+            "@DEST@": nsis_literal(destination),
+            "@RESULT@": nsis_literal(self.results),
+        }.items():
+            body = body.replace(key, value)
+        self.run_fixture(self.adapter(body, extra=self.page_leave), "/S", expected=2)
+        self.assertFalse(self.results.exists(), "PageLeaveReinstall must abort on silent exit code 1")
+        self.assertTrue((self.old / "OTTO.exe").is_file())
+        log_path = Path(self.env["TEMP"]) / "OTTO-install.log"
+        log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        self.assertIn("stage=PREVIOUS-UNINSTALL exit=1 launch-error=0", log_text)
+        self.assertIn("stage=REINSTALL-FAILED exit=1 remaining-main=1", log_text)
+
+    def test_actual_page_leave_preserves_interactive_cancel_semantics(self):
+        reinstall_text = REINSTALL.read_text(encoding="utf-8-sig")
+        self.assertIn('${If} $WixUninstallKey != ""\n      ${AndIf} $UninstallExitCode = 1602', reinstall_text)
+        (self.old / "OTTO.exe").write_text("previous main binary", encoding="utf-8")
+
+        for silent_flag, expect_failure_log in ((0, False), (1, True)):
+            with self.subTest(silent_flag=silent_flag):
+                log_path = Path(self.env["TEMP"]) / "OTTO-install.log"
+                if log_path.exists():
+                    log_path.unlink()
+                executable = self.root / f"page-leave-cancel-{silent_flag}.exe"
+                source = r'''
+Unicode true
+!include "MUI2.nsh"
+!include "FileFunc.nsh"
+!include "LogicLib.nsh"
+!include "nsDialogs.nsh"
+!include "StrFunc.nsh"
+${StrCase}
+${StrLoc}
+${StrRep}
+!define PRODUCTNAME "OTTO runtime fixture"
+!define UNINSTKEY "@REG@\Uninstall"
+!define MANUPRODUCTKEY "@REG@\Product"
+!define MAINBINARYNAME "OTTO"
+Var OttoInstallDirInitialized
+Var OttoPreviousDir
+Var OttoMigrationExitCode
+Var OttoUninstallFailed
+Var OttoPreviousUninstallSilent
+Var CmdLineInstallDir
+Var ReinstallFirstOption
+Var ReinstallSelection
+Var WixUninstallKey
+Var UpdateMode
+Var VersionCompareResult
+Var UninstallCommand
+Var UninstallExitCode
+Var PreviousInstallDir
+Name "OTTO isolated page leave cancel fixture"
+RequestExecutionLevel user
+SilentInstall silent
+OutFile "@OUT@"
+Function .onInit
+  Sleep 150
+  SetShellVarContext current
+  SetRegView 32
+FunctionEnd
+Function OttoLogStage
+  Push $0
+  FileOpen $0 "$TEMP\OTTO-install.log" a
+  FileSeek $0 0 END
+  FileWrite $0 "stage=$R9 dir=[$INSTDIR] prev=[$OttoPreviousDir]$\r$\n"
+  FileClose $0
+  Pop $0
+FunctionEnd
+Function OttoRunPreviousUninstaller
+  StrCpy $OttoPreviousUninstallSilent @SILENT_FLAG@
+  StrCpy $OttoMigrationExitCode 1
+  ClearErrors
+FunctionEnd
+@PAGE_LEAVE@
+Section
+  StrCpy $INSTDIR "@DEST@"
+  StrCpy $WixUninstallKey ""
+  StrCpy $UpdateMode 0
+  StrCpy $VersionCompareResult 1
+  WriteRegStr SHCTX "${MANUPRODUCTKEY}" "" "@OLD@"
+  System::Call 'user32::CreateWindowExW(i 0, w "BUTTON", w "owned fixture radio", i 0x80000009, i 0, i 0, i 1, i 1, p 0, p 0, p 0, p 0) p .r0'
+  ${If} $0 == 0
+    SetErrorLevel 91
+    Quit
+  ${EndIf}
+  StrCpy $ReinstallFirstOption $0
+  SendMessage $ReinstallFirstOption ${BM_SETCHECK} 1 0
+  Call PageLeaveReinstall
+  System::Call 'user32::DestroyWindow(p $ReinstallFirstOption)'
+  WriteINIStr "@RESULT@" "result" "continued" "1"
+SectionEnd
+'''
+                for key, value in {
+                    "@REG@": nsis_literal(self.registry),
+                    "@OUT@": nsis_literal(executable),
+                    "@SILENT_FLAG@": str(silent_flag),
+                    "@PAGE_LEAVE@": self.page_leave,
+                    "@DEST@": nsis_literal(self.root / "dest"),
+                    "@OLD@": nsis_literal(self.old),
+                    "@RESULT@": nsis_literal(self.results),
+                }.items():
+                    source = source.replace(key, value)
+                self.compile_source(self.root / f"page-leave-cancel-{silent_flag}.nsi", source)
+                self.run_fixture(executable, "/S", expected=2)
+                self.assertFalse(self.results.exists())
+                log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+                if expect_failure_log:
+                    self.assertIn("stage=REINSTALL-FAILED exit=1 remaining-main=1", log_text)
+                else:
+                    self.assertNotIn("REINSTALL-FAILED", log_text)
 
 
 if __name__ == "__main__":

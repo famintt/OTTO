@@ -77,7 +77,7 @@ fn save_backup<S: serde::Serialize>(
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temp, path)
+        crate::storage::replace(&temp, path)
     })();
     if let Err(error) = result {
         let _ = std::fs::remove_file(&temp);
@@ -147,10 +147,8 @@ mod platform {
     }
 
     fn backup_path() -> Result<std::path::PathBuf, String> {
-        let appdata = std::env::var_os("APPDATA").ok_or("APPDATA 未设置，无法可靠备份系统代理")?;
-        Ok(std::path::PathBuf::from(appdata)
-            .join("OTTO")
-            .join("sysproxy-backup.json"))
+        // 与 state::app_dir() 保持一致(支持 Portable 与 OTTO_DATA_DIR,安装版仍为 %APPDATA%\OTTO)
+        Ok(crate::storage::try_windows_app_dir()?.join("sysproxy-backup.json"))
     }
 
     fn notify_change() {
@@ -336,9 +334,7 @@ mod macos_platform {
     }
 
     fn backup_path() -> Result<std::path::PathBuf, String> {
-        let home = std::env::var_os("HOME").ok_or("HOME 未设置，无法可靠备份系统代理")?;
-        Ok(std::path::PathBuf::from(home)
-            .join("Library/Application Support/com.famintt.otto/sysproxy-backup.json"))
+        Ok(crate::storage::try_macos_app_dir()?.join("sysproxy-backup.json"))
     }
 
     fn primary_service() -> Result<String, String> {
@@ -632,4 +628,38 @@ pub fn disable() -> Result<(), String> {
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn is_owned() -> bool {
     false
+}
+
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod backup_tests {
+    use super::{clear_backup, load_backup, policy, save_backup};
+
+    #[test]
+    fn save_backup_atomically_overwrites_existing_journal() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("otto-sysproxy-backup-{}-{unique}", std::process::id()));
+        let path = dir.join("sysproxy-backup.json");
+        let first = policy::Lease {
+            original: "orig".to_string(),
+            applied: "step-1".to_string(),
+            pending: Some("step-2".to_string()),
+            restoring: false,
+        };
+        let second = policy::Lease {
+            original: "orig".to_string(),
+            applied: "step-2".to_string(),
+            pending: None,
+            restoring: false,
+        };
+        save_backup(&path, "windows", &first).unwrap();
+        assert_eq!(load_backup::<String>(&path, "windows").unwrap(), Some(first));
+        save_backup(&path, "windows", &second).unwrap();
+        assert_eq!(load_backup::<String>(&path, "windows").unwrap(), Some(second));
+        clear_backup(&path).unwrap();
+        assert_eq!(load_backup::<String>(&path, "windows").unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

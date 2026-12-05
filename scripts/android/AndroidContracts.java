@@ -1,10 +1,13 @@
+import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.net.VpnService;
 import android.os.ParcelFileDescriptor;
 import com.famintt.otto.OttoVpn;
+import com.famintt.otto.OttoVpnService;
 import com.famintt.otto.OttoOtter;
 import io.otterproxy.android.OtterProxy;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -26,12 +29,20 @@ public class AndroidContracts {
   }
   public static void main(String[] args) throws Exception {
     // No real library is loaded: this runtime contains only the stub OtterProxy.
-    ok(OttoOtter.start("otter://mock",17800)==17800,"first native handle");
+    ok(OttoOtter.start("otter://first",17800)==17800,"first native handle");
+    OtterProxy.port=17801;
+    ok(OttoOtter.start("otter://second",17801)==17801,"second distinct-port native handle");
+    ok(OttoOtter.isActive(17800) && OttoOtter.isActive(17801) && !OttoOtter.isActive(17802),"multi-handle port ownership mismatch");
     int before=OtterProxy.starts, stopped=OtterProxy.stops;
-    rejected(() -> OttoOtter.start("otter://second",17801),"second start replaced first");
-    ok(OtterProxy.starts==before && OtterProxy.stops==stopped,"replacement touched native handle");
-    ok(OttoOtter.isActive(17800) && !OttoOtter.isActive(17801),"port ownership mismatch");
-    OttoOtter.stop(); ok(!OttoOtter.isActive(17800),"stop left active handle");
+    rejected(() -> OttoOtter.start("otter://dup",17800),"duplicate-port start replaced existing handle");
+    ok(OtterProxy.starts==before && OtterProxy.stops==stopped,"duplicate-port rejection touched native handle");
+    // Partial stop failure: stops healthy handles and preserves failed handle ownership for retry
+    OtterProxy.failStopHandle=2;
+    rejected(() -> OttoOtter.stop(),"partial stop failure swallowed");
+    ok(!OttoOtter.isActive(17800) && OttoOtter.isActive(17801),"partial stop failure lost ownership or skipped clean handle");
+    OtterProxy.failStopHandle=0;
+    OttoOtter.stop();
+    ok(!OttoOtter.isActive(17800) && !OttoOtter.isActive(17801),"retry stop left active handle");
 
     OtterProxy.port=0; stopped=OtterProxy.stops;
     rejected(() -> OttoOtter.start("otter://zero",17800),"zero native port returned success");
@@ -88,7 +99,58 @@ public class AndroidContracts {
     VpnService.permission=new Intent(); Context permission=new Context();
     ok(OttoVpn.requestStart(permission)==-2 && permission.activities==1 && permission.starts.isEmpty(),"permission flow started service prematurely");
     permission.failActivity=true; ok(OttoVpn.requestStart(permission)==-4,"permission activity failure accepted");
+
+    // ensurePermission contracts: no activity, finishing activity, grant/cancel, serialization, detach
+    ok(OttoVpn.ensurePermission(permission)==-3,"ensurePermission succeeded without activity");
+    Activity finishing=new Activity(); finishing.finishing=true;
+    OttoVpn.INSTANCE.attachActivity$main(finishing);
+    ok(OttoVpn.ensurePermission(permission)==-3,"ensurePermission used finishing activity");
+
+    Activity act=new Activity();
+    OttoVpn.INSTANCE.attachActivity$main(act);
+    CountDownLatch dialogOpen=new CountDownLatch(1);
+    act.onStartConsent=() -> dialogOpen.countDown();
+    AtomicInteger c1=new AtomicInteger(-999), c2=new AtomicInteger(-999);
+    Thread t1=new Thread(() -> c1.set(OttoVpn.ensurePermission(permission)));
+    t1.start();
+    ok(dialogOpen.await(2,TimeUnit.SECONDS),"consent dialog was not launched");
+    Thread t2=new Thread(() -> c2.set(OttoVpn.ensurePermission(permission)));
+    t2.start();
+    Thread.sleep(100);
+    ok(act.startedRequests==1,"concurrent ensurePermission launched second dialog");
     VpnService.permission=null;
+    OttoVpn.INSTANCE.onConsentResult$main(OttoVpn.REQ_CONSENT,Activity.RESULT_OK);
+    t1.join(2000); t2.join(2000);
+    ok(!t1.isAlive() && !t2.isAlive() && c1.get()==0 && c2.get()==0,"serialized ensurePermission failed");
+    ok(act.startedRequests==1,"second ensurePermission re-prompted after grant");
+
+    // detachActivity unblocks pending consent waiter when activity is finishing
+    VpnService.permission=new Intent();
+    CountDownLatch dialogOpen2=new CountDownLatch(1);
+    act.onStartConsent=() -> dialogOpen2.countDown();
+    AtomicInteger c3=new AtomicInteger(-999);
+    Thread t3=new Thread(() -> c3.set(OttoVpn.ensurePermission(permission)));
+    t3.start();
+    ok(dialogOpen2.await(2,TimeUnit.SECONDS),"second consent dialog was not launched");
+    act.finishing=true;
+    OttoVpn.INSTANCE.detachActivity$main(act);
+    t3.join(2000);
+    ok(!t3.isAlive() && c3.get()==-6,"detachActivity did not unblock consent waiter");
+    VpnService.permission=null;
+
+    // OttoOtter uses startWithVpnService when VPN is active
+    Pending vpnForOtter=new Pending(ctx);
+    OttoVpnService.current=new OttoVpnService();
+    ParcelFileDescriptor otterVpnFd=new ParcelFileDescriptor(48);
+    ok(OttoVpn.INSTANCE.onEstablished$main(vpnForOtter.generation,otterVpnFd),"vpn establish for otter");
+    ok(vpnForOtter.done(2000)==48 && OttoVpn.service()!=null,"vpn service missing while active");
+    int vpnStartsBefore=OtterProxy.vpnStarts;
+    ok(OttoOtter.start("otter://with-vpn",17800)==17800,"otter with vpn failed");
+    ok(OtterProxy.vpnStarts==vpnStartsBefore+1,"otter did not use startWithVpnService while vpn active");
+    OttoOtter.stop();
+    OttoVpn.stop(ctx);
+    OttoVpnService.current=null;
+
     System.out.println("Android Kotlin lifecycle contracts passed: "+checks+" assertions (mock Android/native only)");
   }
 }

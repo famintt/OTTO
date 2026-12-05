@@ -63,6 +63,8 @@ pub struct OtterInstance {
     pub name: String,
     pub link: String,
     pub port: u16,
+    /// Otter 上游服务器主机名或 IP(用于桌面 TUN 旁路,防止回环)
+    pub server_host: Option<String>,
     /// 桌面端子进程 pid;Android JNI 实例为 0
     pub pid: u32,
     pub child: Option<std::process::Child>,
@@ -97,89 +99,8 @@ pub struct AppState {
     pub otter: Mutex<OtterRuntime>,
 }
 
-static DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
-/// 移动端在 setup 里用 Tauri 的 app_data_dir 覆盖(Android: /data/data/<pkg>/files)
-pub fn set_app_dir(p: PathBuf) {
-    let _ = DIR_OVERRIDE.set(p);
-}
-
-// A portable marker is resolved beside the executable, never against the
-// current working directory (which may be changed by a shortcut or launcher).
-fn portable_app_dir(executable: &std::path::Path) -> Option<PathBuf> {
-    let directory = executable.parent()?;
-    directory
-        .join("portable.flag")
-        .is_file()
-        .then(|| directory.join("data"))
-}
-
-/// Portable 使用程序旁的 data，其余桌面端保留历史数据位置。
-fn default_app_dir() -> PathBuf {
-    if let Some(p) = std::env::var_os("OTTO_DATA_DIR").filter(|p| !p.is_empty()) {
-        return PathBuf::from(p);
-    }
-    if let Some(directory) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| portable_app_dir(&exe))
-    {
-        return directory;
-    }
-    #[cfg(windows)]
-    {
-        let base = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        return base.join("OTTO");
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-        return home.join("Library").join("Application Support").join("com.famintt.otto");
-    }
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
-    {
-        let base = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
-            .unwrap_or_else(|| PathBuf::from("."));
-        return base.join("OTTO");
-    }
-    #[allow(unreachable_code)]
-    PathBuf::from(".")
-}
-
-pub fn app_dir() -> PathBuf {
-    if let Some(p) = DIR_OVERRIDE.get() {
-        return p.clone();
-    }
-    default_app_dir()
-}
-
-#[cfg(test)]
-mod portable_tests {
-    use super::portable_app_dir;
-
-    #[test]
-    fn marker_keeps_portable_data_beside_the_executable() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("otto-portable-{}-{unique}", std::process::id()));
-        let directory = root.join("Program Files").join("OTTO");
-        std::fs::create_dir_all(&directory).unwrap();
-        let executable = directory.join("OTTO.exe");
-        let marker = directory.join("portable.flag");
-        assert_eq!(portable_app_dir(&executable), None);
-        std::fs::write(&marker, b"").unwrap();
-        assert_eq!(portable_app_dir(&executable), Some(directory.join("data")));
-        std::fs::remove_file(&marker).unwrap();
-        std::fs::create_dir(&marker).unwrap();
-        assert_eq!(portable_app_dir(&executable), None);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}
+#[allow(unused_imports)]
+pub use crate::storage::{app_dir, set_app_dir};
 
 impl AppState {
     pub fn new() -> Result<Self, String> {

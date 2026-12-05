@@ -132,13 +132,245 @@ describe("proxy selection confirmation and latency retention", () => {
     expect(within(row()).getByText("超时")).toBeTruthy();
   });
 
-  it("puts the manual selector before automatic read-only groups and explains where to switch", async () => {
-    setNodes([{ ...otter, group: "自动选择", selectable: false }, alpha, otter]);
+  it("replaces redundant automatic-group rows with two Auto/Manual cards and toggles manual node selection cleanly", async () => {
+    const user = userEvent.setup();
+    const autoOption: ProxyNode = { name: "自动选择", group: "节点选择", kind: "URLTest", delay: null, selected: true, selectable: true };
+    const directOption: ProxyNode = { name: "DIRECT", group: "节点选择", kind: "Direct", delay: null, selected: false, selectable: true };
+    const liveNodes = [
+      { ...alpha, group: "自动选择", delay: 35, selected: true, selectable: false },
+      { ...otter, group: "自动选择", delay: 88, selected: false, selectable: false },
+      autoOption,
+      { ...alpha, delay: 35, selected: false },
+      { ...otter, delay: 88, selected: false },
+      directOption,
+    ];
+    setNodes(liveNodes);
     render(<Proxies />);
-    await screen.findByRole("button", { name: /选择节点 Otter 香港（自动选择）/ });
-    expect(screen.getAllByRole("button", { name: /选择节点/ })[0]).toBe(row(alpha.name));
-    expect((row(otter.name, "自动选择") as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByText(/自动组.*节点选择/)).toBeTruthy();
+
+    const autoCard = await screen.findByRole("button", { name: /^自动/ });
+    const manualCard = screen.getByRole("button", { name: /^手动/ });
+    expect(autoCard.getAttribute("aria-pressed")).toBe("true");
+    expect(manualCard.getAttribute("aria-pressed")).toBe("false");
+    expect(within(autoCard).getByText("Alpha")).toBeTruthy();
+    expect(within(autoCard).getByText("35 ms")).toBeTruthy();
+    expect(within(autoCard).getByText("当前")).toBeTruthy();
+    // Auto mode hides the concrete node list and never duplicates read-only 自动选择 rows.
+    expect(screen.queryByRole("button", { name: /选择节点/ })).toBeNull();
+
+    // Clicking 手动 opens the concrete node list without issuing a premature backend switch.
+    await user.click(manualCard);
+    expect(api.proxySelect).not.toHaveBeenCalled();
+    expect(manualCard.getAttribute("aria-pressed")).toBe("true");
+    expect(autoCard.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByText(/请选择一个节点以切换到手动模式/)).toBeTruthy();
+    expect(row(alpha.name)).toBeTruthy();
+    expect(row(otter.name)).toBeTruthy();
+    expect(row("DIRECT")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /选择节点 自动选择/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /（自动选择）/ })).toBeNull();
+
+    // Clicking 自动 while backend is still Auto collapses the list without calling proxySelect.
+    await user.click(autoCard);
+    expect(api.proxySelect).not.toHaveBeenCalled();
+    expect(autoCard.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.queryByRole("button", { name: /选择节点/ })).toBeNull();
+
+    // Opening 手动 again and selecting a concrete node commits via proxySelect.
+    await user.click(manualCard);
+    setNodes([
+      { ...alpha, group: "自动选择", delay: 35, selected: true, selectable: false },
+      { ...otter, group: "自动选择", delay: 88, selected: false, selectable: false },
+      { ...autoOption, selected: false },
+      { ...alpha, delay: 35, selected: false },
+      { ...otter, delay: 88, selected: true },
+      directOption,
+    ]);
+    await user.click(row(otter.name));
+    expect(api.proxySelect).toHaveBeenLastCalledWith("节点选择", otter.name);
+    await waitFor(() => expect(row(otter.name).getAttribute("aria-pressed")).toBe("true"));
+    expect(within(manualCard).getByText("Otter 香港")).toBeTruthy();
+    expect(within(manualCard).getByText("已启用")).toBeTruthy();
+    expect(within(row(otter.name)).getByText("当前")).toBeTruthy();
+
+    // Clicking 自动 from Manual switches backend back to 自动选择 and collapses the manual list.
+    setNodes(liveNodes);
+    await user.click(autoCard);
+    expect(api.proxySelect).toHaveBeenLastCalledWith("节点选择", "自动选择");
+    await waitFor(() => expect(autoCard.getAttribute("aria-pressed")).toBe("true"));
+    expect(screen.queryByRole("button", { name: /选择节点/ })).toBeNull();
+    expect(screen.getByRole("status").textContent).toContain("已切换至 自动选择");
+  });
+
+  it("supports stopped-core offline Auto/Manual preselection and latency retention across mode toggle", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.coreStatus).mockResolvedValue({ ...status, running: false, pid: null });
+    const autoOption: ProxyNode = { name: "自动选择", group: "节点选择", kind: "URLTest", delay: null, selected: true, selectable: true };
+    const offlineNodes = [autoOption, { ...alpha, selected: false }, { ...otter, selected: false }];
+    setNodes(offlineNodes);
+    render(<Proxies />);
+
+    const autoCard = await screen.findByRole("button", { name: /^自动/ });
+    const manualCard = screen.getByRole("button", { name: /^手动/ });
+    expect(autoCard.getAttribute("aria-pressed")).toBe("true");
+    expect(within(autoCard).getByText("下次启动")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /选择节点/ })).toBeNull();
+
+    // Testing delay while in Auto mode updates the Auto card summary AND carries over to Manual rows.
+    await user.click(screen.getByRole("button", { name: "延迟测试" }));
+    await waitFor(() => expect(within(autoCard).getByText("42 ms")).toBeTruthy());
+    expect(within(autoCard).getByText("当前最低：Alpha")).toBeTruthy();
+
+    await user.click(manualCard);
+    expect(within(row(alpha.name)).getByText("42ms")).toBeTruthy();
+    expect(within(row(otter.name)).getByText("超时")).toBeTruthy();
+
+    setNodes([{ ...autoOption, selected: false }, { ...alpha, selected: true }, { ...otter, selected: false }]);
+    await user.click(row(alpha.name));
+    await waitFor(() => expect(row(alpha.name).getAttribute("aria-pressed")).toBe("true"));
+    expect(within(row(alpha.name)).getByText("下次启动")).toBeTruthy();
+    expect(within(manualCard).getByText("已预选")).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toContain("已预选 Alpha，下次启动生效");
+
+    setNodes(offlineNodes);
+    await user.click(autoCard);
+    await waitFor(() => expect(autoCard.getAttribute("aria-pressed")).toBe("true"));
+    expect(screen.queryByRole("button", { name: /选择节点/ })).toBeNull();
+    expect(within(autoCard).getByText("下次启动")).toBeTruthy();
+    expect(api.coreStart).not.toHaveBeenCalled();
+  });
+
+  it("reports skipped Otter socks5 nodes on Android stopped-core latency test", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.coreStatus).mockResolvedValue({ ...status, running: false, pid: null });
+    vi.mocked(api.proxyDelay).mockResolvedValue([{ ...alpha, delay: 42 }]);
+    render(<Proxies />);
+    await screen.findByRole("button", { name: /选择节点 Otter 香港/ });
+    await user.click(screen.getByRole("button", { name: "延迟测试" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("1 个 Otter 节点需要先启动内核才能测速，其余节点已测完。");
+    expect(within(row(alpha.name)).getByText("42ms")).toBeTruthy();
+  });
+
+  it("handles a core restart emitted mid-proxySelect without swallowing confirmation or errors", async () => {
+    const user = userEvent.setup();
+    const pendingSwitch = deferred<void>();
+    vi.mocked(api.proxySelect).mockImplementationOnce(async () => {
+      const restarted: CoreStatus = { ...status, pid: 2 };
+      vi.mocked(api.coreStatus).mockResolvedValue(restarted);
+      setNodes([{ ...alpha, selected: false }, { ...otter, selected: true }]);
+      listeners.get("core://status")?.({ ...status, running: false, pid: null });
+      listeners.get("core://status")?.(restarted);
+      await pendingSwitch.promise;
+    });
+    render(<Proxies />);
+    await measured();
+    await user.click(row(otter.name));
+    await act(async () => { pendingSwitch.resolve(); });
+    await waitFor(() => expect(row(otter.name).getAttribute("aria-pressed")).toBe("true"));
+    expect(screen.getByRole("status").textContent).toContain("已切换至 Otter 香港");
+    // Session changed (pid 1 -> 2), so stale latency from pid 1 was invalidated cleanly.
+    expect(within(row(alpha.name)).getByText("—")).toBeTruthy();
+
+    // If a mid-restart selection fails, the error must remain visible instead of being cancelled by core://status.
+    const failedSwitch = deferred<void>();
+    vi.mocked(api.proxySelect).mockImplementationOnce(async () => {
+      const stopped: CoreStatus = { ...status, running: false, pid: null };
+      vi.mocked(api.coreStatus).mockResolvedValue(stopped);
+      listeners.get("core://status")?.(stopped);
+      await failedSwitch.promise;
+    });
+    await user.click(row(alpha.name));
+    await act(async () => { failedSwitch.reject(new Error("Otter 启动失败")); });
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Otter 启动失败");
+  });
+
+  it("supports manual node search, latency ascending sort, Otter badge, and per-node delay test", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Linux; Android 15)");
+    const gamma: ProxyNode = { name: "Otter 新加坡", group: "节点选择", kind: "Socks5", delay: null, selected: false, selectable: true };
+    setNodes([
+      { ...alpha, delay: 120, selected: true },
+      { ...otter, delay: 45, selected: false },
+      gamma,
+    ]);
+    vi.mocked(api.proxyDelayOne).mockResolvedValueOnce(18).mockResolvedValueOnce(null);
+    render(<Proxies />);
+    await screen.findByRole("button", { name: /选择节点 Otter 新加坡/ });
+
+    // Multi-handle Otter is active on Android too; Otter protocol badge stays visible without stale single-node limit notice.
+    expect(screen.queryByText(/Android 端同时仅运行 1 个 Otter 节点/)).toBeNull();
+    expect(within(row(otter.name)).getByText("Otter")).toBeTruthy();
+
+    // Per-node delay test via proxy_delay_one updates single node without touching others.
+    await user.click(screen.getByRole("button", { name: "测速 Otter 新加坡" }));
+    expect(api.proxyDelayOne).toHaveBeenCalledWith("节点选择", "Otter 新加坡");
+    await waitFor(() => expect(within(row("Otter 新加坡")).getByText("18ms")).toBeTruthy());
+    expect(within(row(alpha.name)).getByText("120ms")).toBeTruthy();
+
+    // Sort by latency ascending orders 18ms -> 45ms -> 120ms.
+    await user.click(screen.getByRole("button", { name: "延迟升序" }));
+    const ordered = screen.getAllByRole("button", { name: /选择节点/ }).map((el) => el.getAttribute("aria-label"));
+    expect(ordered).toEqual([
+      "选择节点 Otter 新加坡（节点选择）",
+      "选择节点 Otter 香港（节点选择）",
+      "选择节点 Alpha（节点选择）",
+    ]);
+
+    // Search filters by name or Otter protocol keyword and shows empty state when no match.
+    const search = screen.getByLabelText("搜索节点");
+    await user.type(search, "otter");
+    expect(screen.getAllByRole("button", { name: /选择节点/ })).toHaveLength(2);
+    await user.clear(search);
+    await user.type(search, "不存在节点");
+    expect(screen.getByText("未找到匹配的节点")).toBeTruthy();
+
+    // Per-node timeout returns null and shows 超时 cleanly.
+    await user.clear(search);
+    await user.click(screen.getByRole("button", { name: "测速 Alpha" }));
+    await waitFor(() => expect(within(row(alpha.name)).getByText("超时")).toBeTruthy());
+    vi.restoreAllMocks();
+  });
+
+  it("clears stale search filters on newly imported profile and tests concrete nodes cleanly in Manual mode", async () => {
+    const user = userEvent.setup();
+    render(<Proxies />);
+    await screen.findByRole("button", { name: /选择节点 Alpha/ });
+    await user.type(screen.getByLabelText("搜索节点"), "Alpha");
+    expect(screen.queryByRole("button", { name: /选择节点 Otter 香港/ })).toBeNull();
+
+    // Simulate importing a fresh single-node profile (active_profile=2, default Auto selected).
+    const imported: Settings = { ...initialSettings, revision: 8, active_profile: 2, proxy_selections: {} };
+    const newProfile: Profile = { id: 2, name: "fresh-node", kind: "local", url: null, node_count: 1, updated_at: 20, nodes: ["vless://fresh"], otter_links: [] };
+    const freshAuto: ProxyNode = { name: "自动选择", group: "节点选择", kind: "URLTest", delay: null, selected: true, selectable: true };
+    const freshLeaf: ProxyNode = { name: "Fresh-SG", group: "节点选择", kind: "VLESS", delay: null, selected: false, selectable: true };
+    const freshDirect: ProxyNode = { name: "DIRECT", group: "节点选择", kind: "Direct", delay: null, selected: false, selectable: true };
+    vi.mocked(api.settingsGet).mockResolvedValue(imported);
+    vi.mocked(api.profiles).mockResolvedValue([profile, newProfile]);
+    setNodes([
+      { ...freshLeaf, group: "自动选择", selected: false, selectable: false },
+      freshAuto,
+      freshLeaf,
+      freshDirect,
+    ]);
+    vi.mocked(api.proxyDelay).mockResolvedValue([{ ...freshLeaf, delay: 29 }]);
+    vi.mocked(api.proxyDelayOne).mockResolvedValue(24);
+
+    await emit("core://settings", imported);
+    const manualCard = await screen.findByRole("button", { name: /^手动/ });
+    await user.click(manualCard);
+
+    // Search input was cleared so Fresh-SG is immediately visible (never hidden as "未找到匹配的节点").
+    expect((screen.getByLabelText("搜索节点") as HTMLInputElement).value).toBe("");
+    await screen.findByRole("button", { name: "选择节点 Fresh-SG（节点选择）" });
+
+    // Both batch 延迟测试 and per-node 测速 work cleanly in Manual mode on the newly imported profile.
+    await user.click(screen.getByRole("button", { name: "延迟测试" }));
+    await waitFor(() => expect(within(row("Fresh-SG")).getByText("29ms")).toBeTruthy());
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "测速 Fresh-SG" }));
+    await waitFor(() => expect(within(row("Fresh-SG")).getByText("24ms")).toBeTruthy());
   });
 });
 

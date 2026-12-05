@@ -292,7 +292,8 @@ fn parse_vless(p: &Parts) -> Result<Node, String> {
         m.insert(s("skip-cert-verify"), Value::Bool(true));
     }
 
-    let net = get(&p.query, "type").unwrap_or("tcp");
+    let raw_net = get(&p.query, "type").unwrap_or("tcp");
+    let net = if raw_net == "http" { "h2" } else { raw_net };
     m.insert(s("network"), s(net));
     match net {
         "ws" => {
@@ -310,12 +311,10 @@ fn parse_vless(p: &Parts) -> Result<Node, String> {
             o.insert(s("grpc-service-name"), s(get(&p.query, "serviceName").unwrap_or("")));
             m.insert(s("grpc-opts"), Value::Mapping(o));
         }
-        "h2" | "http" => {
+        "h2" => {
             let mut o = Mapping::new();
             o.insert(s("path"), s(get(&p.query, "path").unwrap_or("/")));
             if let Some(h) = get(&p.query, "host") {
-                let mut hd = Mapping::new();
-                hd.insert(s("Host"), s(h));
                 o.insert(s("host"), Value::Sequence(vec![s(h)]));
             }
             m.insert(s("h2-opts"), Value::Mapping(o));
@@ -337,15 +336,35 @@ fn parse_trojan(p: &Parts) -> Result<Node, String> {
     if let Some(v) = get(&p.query, "sni").or_else(|| get(&p.query, "peer")) {
         m.insert(s("sni"), s(v));
     }
+    if let Some(v) = get(&p.query, "alpn") {
+        m.insert(s("alpn"), alpn_list(v));
+    }
+    if let Some(v) = get(&p.query, "fp").or_else(|| get(&p.query, "client-fingerprint")) {
+        m.insert(s("client-fingerprint"), s(v));
+    }
     if insecure(&p.query) {
         m.insert(s("skip-cert-verify"), Value::Bool(true));
     }
     let net = get(&p.query, "type").unwrap_or("tcp");
-    if net == "ws" {
-        m.insert(s("network"), s("ws"));
-        let mut o = Mapping::new();
-        o.insert(s("path"), s(get(&p.query, "path").unwrap_or("/")));
-        m.insert(s("ws-opts"), Value::Mapping(o));
+    match net {
+        "ws" => {
+            m.insert(s("network"), s("ws"));
+            let mut o = Mapping::new();
+            o.insert(s("path"), s(get(&p.query, "path").unwrap_or("/")));
+            if let Some(h) = get(&p.query, "host") {
+                let mut hd = Mapping::new();
+                hd.insert(s("Host"), s(h));
+                o.insert(s("headers"), Value::Mapping(hd));
+            }
+            m.insert(s("ws-opts"), Value::Mapping(o));
+        }
+        "grpc" => {
+            m.insert(s("network"), s("grpc"));
+            let mut o = Mapping::new();
+            o.insert(s("grpc-service-name"), s(get(&p.query, "serviceName").unwrap_or("")));
+            m.insert(s("grpc-opts"), Value::Mapping(o));
+        }
+        _ => {}
     }
     Ok(Node { name: name_of(p, "Trojan 节点"), body: m })
 }
@@ -793,6 +812,196 @@ pub fn selection_candidate(settings: &Settings, profiles: &[crate::model::Profil
     Ok(candidate)
 }
 
+/// 桌面 TUN 模式下 Otter 二级内核的旁路信息,防止 otter-client 出站回环进入 TUN。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OtterBypass {
+    pub process_names: Vec<String>,
+    pub domains: Vec<String>,
+    pub ipv4s: Vec<std::net::Ipv4Addr>,
+    pub ipv6s: Vec<std::net::Ipv6Addr>,
+}
+
+fn is_bypassable_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    !ip.is_loopback() && !ip.is_unspecified() && !(a == 198 && (b == 18 || b == 19))
+}
+
+fn is_bypassable_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    !ip.is_loopback() && !ip.is_unspecified()
+}
+
+fn valid_bypass_domain(host: &str) -> Option<String> {
+    let host = host.trim();
+    if host.is_empty()
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.split('.').any(|label| label.is_empty())
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
+    {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+fn push_bypass_ip(
+    ip: std::net::IpAddr,
+    ipv4s: &mut Vec<std::net::Ipv4Addr>,
+    ipv6s: &mut Vec<std::net::Ipv6Addr>,
+    seen_v4: &mut HashSet<std::net::Ipv4Addr>,
+    seen_v6: &mut HashSet<std::net::Ipv6Addr>,
+) {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if is_bypassable_ipv4(v4) && seen_v4.insert(v4) {
+                ipv4s.push(v4);
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                if is_bypassable_ipv4(v4) && seen_v4.insert(v4) {
+                    ipv4s.push(v4);
+                }
+            } else if is_bypassable_ipv6(v6) && seen_v6.insert(v6) {
+                ipv6s.push(v6);
+            }
+        }
+    }
+}
+
+impl OtterBypass {
+    pub fn from_hosts_with_resolver(
+        hosts: &[String],
+        process_names: Vec<String>,
+        resolve: impl Fn(&str) -> Vec<std::net::IpAddr>,
+    ) -> Self {
+        let mut domains = Vec::new();
+        let mut ipv4s = Vec::new();
+        let mut ipv6s = Vec::new();
+        let mut seen_domains = HashSet::new();
+        let mut seen_v4 = HashSet::new();
+        let mut seen_v6 = HashSet::new();
+        for host in hosts {
+            let trimmed = host.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+                push_bypass_ip(ip, &mut ipv4s, &mut ipv6s, &mut seen_v4, &mut seen_v6);
+            } else if let Some(domain) = valid_bypass_domain(trimmed) {
+                if seen_domains.insert(domain.clone()) {
+                    for ip in resolve(&domain) {
+                        push_bypass_ip(ip, &mut ipv4s, &mut ipv6s, &mut seen_v4, &mut seen_v6);
+                    }
+                    domains.push(domain);
+                }
+            }
+        }
+        Self { process_names, domains, ipv4s, ipv6s }
+    }
+
+    /// 在启动 mihomo(TUN 尚未接管系统路由)之前,尽力解析 Otter 域名服务器得到真实 IP。
+    /// 离线或 DNS 超时不会导致启动失败,最长阻塞 2 秒。
+    pub fn resolve(hosts: &[String], process_names: Vec<String>) -> Self {
+        use std::net::ToSocketAddrs;
+        let mut unique_domains = Vec::new();
+        let mut seen_domains = HashSet::new();
+        for host in hosts {
+            if let Some(domain) = valid_bypass_domain(host) {
+                if seen_domains.insert(domain.clone()) {
+                    unique_domains.push(domain);
+                }
+            }
+        }
+        let mut resolved_map: HashMap<String, Vec<std::net::IpAddr>> = HashMap::new();
+        if !unique_domains.is_empty() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            for domain in &unique_domains {
+                let tx = tx.clone();
+                let d = domain.clone();
+                std::thread::spawn(move || {
+                    let ips = (d.as_str(), 443u16)
+                        .to_socket_addrs()
+                        .map(|iter| iter.map(|addr| addr.ip()).collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    let _ = tx.send((d, ips));
+                });
+            }
+            drop(tx);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            for _ in 0..unique_domains.len() {
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                match rx.recv_timeout(remaining) {
+                    Ok((domain, ips)) => {
+                        resolved_map.insert(domain, ips);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        Self::from_hosts_with_resolver(hosts, process_names, |domain| {
+            resolved_map.get(domain).cloned().unwrap_or_default()
+        })
+    }
+}
+
+/// 按与 `render_config` 完全一致的保留名/去重顺序,计算每条 `otter_links` 最终渲染出的代理节点名。
+pub fn resolved_otter_names(nodes: &[Node], clash: &[Value], otter_links: &[String]) -> Vec<String> {
+    let mut seen: HashSet<String> = ["自动选择", "节点选择", "DIRECT", "REJECT", "GLOBAL"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let mut next = HashMap::new();
+    for n in nodes {
+        unique_name(&n.name, &mut seen, &mut next);
+    }
+    for p in clash {
+        if let Some(m) = p.as_mapping() {
+            let raw = m.get(&s("name")).and_then(|v| v.as_str()).unwrap_or("节点");
+            unique_name(raw, &mut seen, &mut next);
+        }
+    }
+    otter_links
+        .iter()
+        .enumerate()
+        .map(|(index, link)| {
+            let raw = otter_display_name(link, index);
+            unique_name(&raw, &mut seen, &mut next)
+        })
+        .collect()
+}
+
+/// Android 只能激活单条 Otter 句柄:按最终去重节点名定位当前选中的 Otter 链接索引(未命中则回退 0)。
+pub fn select_android_otter_index(
+    nodes: &[Node],
+    clash: &[Value],
+    otter_links: &[String],
+    selected: Option<&str>,
+) -> usize {
+    let names = resolved_otter_names(nodes, clash, otter_links);
+    selected
+        .and_then(|target| names.iter().position(|name| name == target))
+        .unwrap_or(0)
+}
+
+/// 若 `proxy_name` 对应配置中的某个 Otter 节点,返回其原始 `otter://` 链接。
+pub fn otter_link_for_proxy_name(
+    nodes: &[Node],
+    clash: &[Value],
+    otter_links: &[String],
+    proxy_name: &str,
+) -> Option<String> {
+    let names = resolved_otter_names(nodes, clash, otter_links);
+    names
+        .iter()
+        .position(|name| name == proxy_name)
+        .and_then(|idx| otter_links.get(idx).cloned())
+}
+
 /// 生成完整 config.yaml
 ///
 /// `otter` 里每项 (名称, 本地端口) 追加一条指向 otter-client 的 socks5 出站,
@@ -811,18 +1020,14 @@ pub fn build_config_full(
     otter: &[(String, u16)],
     tun_fd: Option<i32>,
 ) -> String {
-    render_config(settings, nodes, clash, otter, tun_fd).unwrap_or_default()
+    render_config(settings, nodes, clash, otter, tun_fd, &OtterBypass::default()).unwrap_or_default()
 }
 
-/// 内核启动/重载使用此入口:没有出口时返回错误,不把代理请求隐式改为直连。
-/// Clash 节点只检查结构和 type,保留协议扩展字段,完整协议验证仍由内核负责。
-pub fn build_config_checked(
-    settings: &Settings,
+fn validate_config_inputs(
     nodes: &[Node],
     clash: &[Value],
     otter: &[(String, u16)],
-    tun_fd: Option<i32>,
-) -> Result<String, String> {
+) -> Result<(), String> {
     let count = nodes.len().saturating_add(clash.len()).saturating_add(otter.len());
     if count == 0 {
         return Err("没有可用代理出口,请检查当前配置及 Otter 是否已就绪".into());
@@ -842,7 +1047,31 @@ pub fn build_config_checked(
     if otter.iter().any(|(_, port)| *port == 0) {
         return Err("Otter SOCKS 出口端口无效".into());
     }
-    render_config(settings, nodes, clash, otter, tun_fd)
+    Ok(())
+}
+
+/// 内核启动/重载使用此入口:没有出口时返回错误,不把代理请求隐式改为直连。
+/// Clash 节点只检查结构和 type,保留协议扩展字段,完整协议验证仍由内核负责。
+pub fn build_config_checked(
+    settings: &Settings,
+    nodes: &[Node],
+    clash: &[Value],
+    otter: &[(String, u16)],
+    tun_fd: Option<i32>,
+) -> Result<String, String> {
+    build_config_checked_with_bypass(settings, nodes, clash, otter, tun_fd, &OtterBypass::default())
+}
+
+pub fn build_config_checked_with_bypass(
+    settings: &Settings,
+    nodes: &[Node],
+    clash: &[Value],
+    otter: &[(String, u16)],
+    tun_fd: Option<i32>,
+    bypass: &OtterBypass,
+) -> Result<String, String> {
+    validate_config_inputs(nodes, clash, otter)?;
+    render_config(settings, nodes, clash, otter, tun_fd, bypass)
 }
 
 fn render_config(
@@ -851,6 +1080,7 @@ fn render_config(
     clash: &[Value],
     otter: &[(String, u16)],
     tun_fd: Option<i32>,
+    bypass: &OtterBypass,
 ) -> Result<String, String> {
     let mut root = Mapping::new();
     let put = |m: &mut Mapping, k: &str, v: Value| {
@@ -868,9 +1098,32 @@ fn render_config(
         s(&format!("127.0.0.1:{}", settings.ctl_port)),
     );
     put(&mut root, "secret", s(&settings.ctl_secret));
-    put(&mut root, "find-process-mode", s("strict"));
+    // 非 root Android 的 SELinux 禁止内核扫描 /proc/net/tcp 查进程 UID，tun_fd 模式下必须关闭。
+    put(&mut root, "find-process-mode", s(if tun_fd.is_some() { "off" } else { "strict" }));
     put(&mut root, "unified-delay", Value::Bool(true));
     put(&mut root, "tcp-concurrent", Value::Bool(true));
+
+    if settings.tun {
+        // TUN 模式下开启 SNI/Host 嗅探并覆盖目标域名：即使 DNS 被缓存、走 DoH 或 Windows SMHNR 泄漏，
+        // 也能把 TLS/HTTP/QUIC 原始 IP 连接还原为域名发给上游（含 Otter SOCKS5）。
+        let mut sniffer = Mapping::new();
+        sniffer.insert(s("enable"), Value::Bool(true));
+        sniffer.insert(s("parse-pure-ip"), Value::Bool(true));
+        sniffer.insert(s("override-destination"), Value::Bool(true));
+        let mut sniff = Mapping::new();
+        let mut http_sniff = Mapping::new();
+        http_sniff.insert(s("ports"), Value::Sequence(vec![Value::Number(80.into()), s("8080-8880")]));
+        http_sniff.insert(s("override-destination"), Value::Bool(true));
+        sniff.insert(s("HTTP"), Value::Mapping(http_sniff));
+        let mut tls_sniff = Mapping::new();
+        tls_sniff.insert(s("ports"), Value::Sequence(vec![Value::Number(443.into()), Value::Number(8443.into())]));
+        sniff.insert(s("TLS"), Value::Mapping(tls_sniff));
+        let mut quic_sniff = Mapping::new();
+        quic_sniff.insert(s("ports"), Value::Sequence(vec![Value::Number(443.into()), Value::Number(8443.into())]));
+        sniff.insert(s("QUIC"), Value::Mapping(quic_sniff));
+        sniffer.insert(s("sniff"), Value::Mapping(sniff));
+        put(&mut root, "sniffer", Value::Mapping(sniffer));
+    }
 
     let mut profile = Mapping::new();
     // App-owned per-profile choice must win over an old core cache.
@@ -878,14 +1131,69 @@ fn render_config(
     profile.insert(s("store-fake-ip"), Value::Bool(true));
     put(&mut root, "profile", Value::Mapping(profile));
 
+    let mut bypass_domains: Vec<String> = Vec::new();
+    let mut seen_domains = HashSet::new();
+    for raw in &bypass.domains {
+        if let Some(domain) = valid_bypass_domain(raw) {
+            if seen_domains.insert(domain.clone()) {
+                bypass_domains.push(domain);
+            }
+        }
+    }
+    let mut bypass_ipv4s: Vec<std::net::Ipv4Addr> = Vec::new();
+    let mut seen_v4 = HashSet::new();
+    for &ip in &bypass.ipv4s {
+        if is_bypassable_ipv4(ip) && seen_v4.insert(ip) {
+            bypass_ipv4s.push(ip);
+        }
+    }
+    let mut bypass_ipv6s: Vec<std::net::Ipv6Addr> = Vec::new();
+    let mut seen_v6 = HashSet::new();
+    for &ip in &bypass.ipv6s {
+        if let Some(v4) = ip.to_ipv4_mapped() {
+            if is_bypassable_ipv4(v4) && seen_v4.insert(v4) {
+                bypass_ipv4s.push(v4);
+            }
+        } else if is_bypassable_ipv6(ip) && seen_v6.insert(ip) {
+            bypass_ipv6s.push(ip);
+        }
+    }
+
     let mut dns = Mapping::new();
     dns.insert(s("enable"), Value::Bool(true));
     dns.insert(s("ipv6"), Value::Bool(settings.ipv6));
     dns.insert(s("enhanced-mode"), s("fake-ip"));
     dns.insert(s("fake-ip-range"), s("198.18.0.1/16"));
+    if settings.tun || !bypass_domains.is_empty() {
+        const BASE_FAKE_IP_FILTER: &[&str] = &[
+            "*.lan",
+            "*.local",
+            "localhost.ptlogin2.qq.com",
+            "+.msftconnecttest.com",
+            "+.msftncsi.com",
+            "dns.msftncsi.com",
+            "time.*.com",
+            "ntp.*.com",
+        ];
+        let mut fake_ip_filter: Vec<Value> = BASE_FAKE_IP_FILTER.iter().map(|d| s(d)).collect();
+        for domain in &bypass_domains {
+            if !BASE_FAKE_IP_FILTER.iter().any(|base| base.eq_ignore_ascii_case(domain)) {
+                fake_ip_filter.push(s(domain));
+            }
+        }
+        dns.insert(s("fake-ip-filter"), Value::Sequence(fake_ip_filter));
+    }
     dns.insert(
         s("default-nameserver"),
         Value::Sequence(vec![s("223.5.5.5"), s("1.1.1.1")]),
+    );
+    dns.insert(
+        s("proxy-server-nameserver"),
+        Value::Sequence(vec![
+            s("223.5.5.5"),
+            s("119.29.29.29"),
+            s("https://doh.pub/dns-query"),
+        ]),
     );
     dns.insert(
         s("nameserver"),
@@ -906,8 +1214,10 @@ fn render_config(
     if settings.tun {
         let mut tun = Mapping::new();
         tun.insert(s("enable"), Value::Bool(true));
-        tun.insert(s("stack"), s("mixed"));
-        tun.insert(s("dns-hijack"), Value::Sequence(vec![s("any:53")]));
+        // gVisor 用户态协议栈在非 root Android VpnService 与 Windows（防火墙/Hyper-V/WSL 共存）下
+        // 均稳定接管 TCP+UDP，避免 mixed/system 栈的内核回弹丢包。
+        tun.insert(s("stack"), s("gvisor"));
+        tun.insert(s("dns-hijack"), Value::Sequence(vec![s("any:53"), s("tcp://any:53")]));
         match tun_fd {
             // 接口已由 VpnService 建好:地址/路由/MTU 都在系统侧,内核只接管 fd
             Some(fd) => {
@@ -916,8 +1226,32 @@ fn render_config(
                 tun.insert(s("auto-detect-interface"), Value::Bool(false));
             }
             None => {
+                tun.insert(s("device"), s("OTTO"));
                 tun.insert(s("auto-route"), Value::Bool(true));
                 tun.insert(s("auto-detect-interface"), Value::Bool(true));
+                tun.insert(s("endpoint-independent-nat"), Value::Bool(true));
+                // 桌面 TUN 始终排除环回/局域网/组播与 Otter 上游服务器 IP，防止全局/规则模式下局部流量与 Otter 回环。
+                const BASE_ROUTE_EXCLUDE: &[&str] = &[
+                    "127.0.0.0/8",
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "100.64.0.0/10",
+                    "224.0.0.0/4",
+                    "255.255.255.255/32",
+                    "::1/128",
+                    "fc00::/7",
+                    "fe80::/10",
+                ];
+                let mut route_exclude: Vec<Value> = BASE_ROUTE_EXCLUDE.iter().map(|cidr| s(cidr)).collect();
+                for ip in &bypass_ipv4s {
+                    route_exclude.push(s(&format!("{ip}/32")));
+                }
+                for ip in &bypass_ipv6s {
+                    route_exclude.push(s(&format!("{ip}/128")));
+                }
+                tun.insert(s("route-exclude-address"), Value::Sequence(route_exclude));
             }
         }
         put(&mut root, "tun", Value::Mapping(tun));
@@ -1005,8 +1339,46 @@ fn render_config(
     groups.push(Value::Mapping(global));
     put(&mut root, "proxy-groups", Value::Sequence(groups));
 
+    // Otter 二级内核直连旁路规则置于最前,防止在规则模式下被默认策略捕获回环。
+    let mut rules: Vec<Value> = Vec::new();
+    let mut proc_names: Vec<String> = Vec::new();
+    let mut push_proc = |raw: &str| {
+        let name = raw.trim();
+        if name.is_empty() || name.contains(',') || name.chars().any(char::is_control) {
+            return;
+        }
+        let dup = if cfg!(windows) {
+            proc_names.iter().any(|existing| existing.eq_ignore_ascii_case(name))
+        } else {
+            proc_names.iter().any(|existing| existing == name)
+        };
+        if !dup {
+            proc_names.push(name.to_string());
+        }
+    };
+    if !otter.is_empty() && tun_fd.is_none() {
+        #[cfg(windows)]
+        push_proc("otter-client.exe");
+        #[cfg(all(not(windows), not(target_os = "android")))]
+        push_proc("otter-client");
+    }
+    for proc_name in &bypass.process_names {
+        push_proc(proc_name);
+    }
+    for proc_name in proc_names {
+        rules.push(s(&format!("PROCESS-NAME,{proc_name},DIRECT")));
+    }
+    for domain in &bypass_domains {
+        rules.push(s(&format!("DOMAIN,{domain},DIRECT")));
+    }
+    for ip in &bypass_ipv4s {
+        rules.push(s(&format!("IP-CIDR,{ip}/32,DIRECT,no-resolve")));
+    }
+    for ip in &bypass_ipv6s {
+        rules.push(s(&format!("IP-CIDR6,{ip}/128,DIRECT,no-resolve")));
+    }
     // Private ranges do not require a GeoIP database or a first-run download.
-    let rules = vec![
+    rules.extend([
         s("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"),
         s("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"),
         s("IP-CIDR,172.16.0.0/12,DIRECT,no-resolve"),
@@ -1017,7 +1389,7 @@ fn render_config(
         s("IP-CIDR6,fc00::/7,DIRECT,no-resolve"),
         s("IP-CIDR6,fe80::/10,DIRECT,no-resolve"),
         s("MATCH,节点选择"),
-    ];
+    ]);
     put(&mut root, "rules", Value::Sequence(rules));
 
     let mut head = String::from("# 由 OTTO 生成,请勿手工编辑\n");
@@ -1451,8 +1823,20 @@ rules:
             actual.as_mapping_mut().unwrap().remove(&s("name"));
             assert_eq!(actual, expected, "Clash 字段必须完整保留");
         }
+        assert_eq!(config["find-process-mode"].as_str(), Some("off"));
+        assert_eq!(config["sniffer"]["enable"].as_bool(), Some(true));
+        assert_eq!(config["sniffer"]["override-destination"].as_bool(), Some(true));
+        assert_eq!(config["tun"]["stack"].as_str(), Some("gvisor"));
         assert_eq!(config["tun"]["file-descriptor"].as_i64(), Some(57));
         assert_eq!(config["tun"]["auto-route"].as_bool(), Some(false));
+        assert_eq!(config["tun"]["auto-detect-interface"].as_bool(), Some(false));
+        let android_hijack: Vec<&str> = config["tun"]["dns-hijack"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(android_hijack, vec!["any:53", "tcp://any:53"]);
     }
 
     #[test]
@@ -1522,6 +1906,167 @@ rules:
         // base64 订阅("vless://123\" 的 base64)
         let raw = b64_decode("dmxlc3M6Ly8xMjM=").expect("base64 解码失败");
         assert_eq!(String::from_utf8(raw).unwrap(), "vless://123");
+    }
+
+    #[test]
+    fn desktop_tun_config_emits_otter_bypass_and_excludes_loopback_or_fake_ip() {
+        let bypass = OtterBypass::from_hosts_with_resolver(
+            &[
+                "203.0.113.10".into(),
+                "127.0.0.1".into(),
+                "0.0.0.0".into(),
+                "198.18.0.5".into(),
+                "2001:db8::10".into(),
+                "::1".into(),
+                "::".into(),
+                "otter.example.com".into(),
+                "otter.example.com".into(),
+            ],
+            vec!["otter-client.exe".into(), "custom-otter.exe".into()],
+            |domain| {
+                assert_eq!(domain, "otter.example.com");
+                vec![
+                    "198.51.100.20".parse().unwrap(),
+                    "198.18.0.99".parse().unwrap(),
+                    "127.0.0.1".parse().unwrap(),
+                    "2001:db8::20".parse().unwrap(),
+                ]
+            },
+        );
+        let settings = Settings {
+            tun: true,
+            mode: "global".into(),
+            ctl_secret: "0123456789abcdef".into(),
+            ..Settings::default()
+        };
+        let text = build_config_checked_with_bypass(
+            &settings,
+            &[],
+            &[],
+            &[("KR-otter".into(), 17800)],
+            None,
+            &bypass,
+        )
+        .unwrap();
+        let cfg: Value = serde_yaml::from_str(&text).unwrap();
+
+        assert_eq!(cfg["find-process-mode"].as_str(), Some("strict"));
+        assert_eq!(cfg["sniffer"]["enable"].as_bool(), Some(true));
+        assert_eq!(cfg["sniffer"]["parse-pure-ip"].as_bool(), Some(true));
+        assert_eq!(cfg["sniffer"]["override-destination"].as_bool(), Some(true));
+        assert_eq!(cfg["tun"]["stack"].as_str(), Some("gvisor"));
+        assert_eq!(cfg["tun"]["device"].as_str(), Some("OTTO"));
+        assert_eq!(cfg["tun"]["endpoint-independent-nat"].as_bool(), Some(true));
+
+        let hijack: Vec<&str> = cfg["tun"]["dns-hijack"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(hijack, vec!["any:53", "tcp://any:53"]);
+
+        let exclude: Vec<&str> = cfg["tun"]["route-exclude-address"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for expected in [
+            "127.0.0.0/8",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "::1/128",
+            "fc00::/7",
+            "fe80::/10",
+            "203.0.113.10/32",
+            "198.51.100.20/32",
+            "2001:db8::10/128",
+            "2001:db8::20/128",
+        ] {
+            assert!(exclude.contains(&expected), "missing route-exclude-address {expected}");
+        }
+        assert!(!exclude.contains(&"198.18.0.5/32"));
+        assert!(!exclude.contains(&"198.18.0.99/32"));
+        assert!(!exclude.contains(&"127.0.0.1/32"));
+        assert!(!exclude.contains(&"0.0.0.0/32"));
+
+        let filter: Vec<&str> = cfg["dns"]["fake-ip-filter"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(filter.contains(&"*.lan"));
+        assert!(filter.contains(&"*.local"));
+        assert!(filter.contains(&"+.msftconnecttest.com"));
+        assert!(filter.contains(&"otter.example.com"));
+
+        let rules: Vec<&str> = cfg["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(rules.contains(&"PROCESS-NAME,otter-client.exe,DIRECT"));
+        assert!(rules.contains(&"PROCESS-NAME,custom-otter.exe,DIRECT"));
+        assert!(rules.contains(&"DOMAIN,otter.example.com,DIRECT"));
+        assert!(rules.contains(&"IP-CIDR,203.0.113.10/32,DIRECT,no-resolve"));
+        assert!(rules.contains(&"IP-CIDR,198.51.100.20/32,DIRECT,no-resolve"));
+        assert!(rules.contains(&"IP-CIDR6,2001:db8::10/128,DIRECT,no-resolve"));
+        assert!(rules.contains(&"IP-CIDR6,2001:db8::20/128,DIRECT,no-resolve"));
+        assert_eq!(rules.last().copied(), Some("MATCH,节点选择"));
+        let match_pos = rules.iter().position(|r| *r == "MATCH,节点选择").unwrap();
+        let proc_pos = rules.iter().position(|r| *r == "PROCESS-NAME,otter-client.exe,DIRECT").unwrap();
+        assert!(proc_pos < match_pos);
+    }
+
+    #[test]
+    fn resolved_otter_names_and_android_selection_match_post_dedupe_names() {
+        let mut uri = node(VLESS);
+        uri.name = "Otter".into();
+        let links = vec![
+            "otter://first".to_string(),
+            "otter://second".to_string(),
+            "otter://dup1#HK-node".to_string(),
+            "otter://dup2#HK-node".to_string(),
+        ];
+        let names = resolved_otter_names(&[uri.clone()], &[], &links);
+        assert_eq!(names, vec!["Otter 2", "Otter 2 2", "HK-node-otter", "HK-node-otter 2"]);
+        assert_eq!(select_android_otter_index(&[uri.clone()], &[], &links, Some("Otter 2 2")), 1);
+        assert_eq!(select_android_otter_index(&[uri.clone()], &[], &links, Some("HK-node-otter 2")), 3);
+        assert_eq!(select_android_otter_index(&[uri.clone()], &[], &links, Some("自动选择")), 0);
+        assert_eq!(
+            otter_link_for_proxy_name(&[uri.clone()], &[], &links, "HK-node-otter 2").as_deref(),
+            Some("otter://dup2#HK-node")
+        );
+        assert_eq!(otter_link_for_proxy_name(&[uri], &[], &links, "自动选择"), None);
+    }
+
+    #[test]
+    fn vless_http_and_trojan_transport_fields_are_preserved() {
+        let vless_h2 = body_json(&node(
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443?type=http&security=tls&host=cdn.example.com&path=%2Fh2#VHTTP"
+        ));
+        assert_eq!(vless_h2["network"], "h2");
+        assert_eq!(vless_h2["h2-opts"]["path"], "/h2");
+        assert_eq!(vless_h2["h2-opts"]["host"][0], "cdn.example.com");
+
+        let trojan_ws = body_json(&node(
+            "trojan://secret@example.com:443?type=ws&host=ws.example.com&path=%2Fws&alpn=h2,http/1.1&fp=chrome#TWS"
+        ));
+        assert_eq!(trojan_ws["network"], "ws");
+        assert_eq!(trojan_ws["ws-opts"]["path"], "/ws");
+        assert_eq!(trojan_ws["ws-opts"]["headers"]["Host"], "ws.example.com");
+        assert_eq!(trojan_ws["alpn"][0], "h2");
+        assert_eq!(trojan_ws["client-fingerprint"], "chrome");
+
+        let trojan_grpc = body_json(&node(
+            "trojan://secret@example.com:443?type=grpc&serviceName=my-svc#TGRPC"
+        ));
+        assert_eq!(trojan_grpc["network"], "grpc");
+        assert_eq!(trojan_grpc["grpc-opts"]["grpc-service-name"], "my-svc");
     }
 }
 

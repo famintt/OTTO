@@ -14,7 +14,7 @@ use crate::model::{Profile, ProxyNode, Settings};
 use crate::state::{AppState, OtterRuntime, Runtime};
 
 static OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-const CONCURRENCY: usize = 16;
+const CONCURRENCY: usize = 24;
 const NODE_TIMEOUT: Duration = Duration::from_secs(8);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -79,6 +79,7 @@ impl Worker {
         app: Option<tauri::AppHandle>,
         source_work: PathBuf,
         exe: PathBuf,
+        otter_exe: Option<PathBuf>,
         mut settings: Settings,
         profile: Profile,
     ) -> Result<Self, String> {
@@ -110,14 +111,18 @@ impl Worker {
         if !links.is_empty() {
             // Android's JNI bridge owns one global Otter handle; private probes cannot share it.
             #[cfg(target_os = "android")]
-            return Err("Android Otter 节点请先启动内核，再测试延迟".into());
+            {
+                let _ = otter_exe;
+                return Err("Android Otter 节点请先启动内核，再测试延迟".into());
+            }
             #[cfg(not(target_os = "android"))]
             {
                 worker.otter_started = true;
-                crate::otter::start_all_silent(
+                crate::otter::start_all_silent_with_exe(
                     app.as_ref().ok_or("Otter 测速需要应用上下文")?,
                     &worker.state,
                     &links,
+                    otter_exe,
                 )?;
             }
         }
@@ -187,18 +192,14 @@ impl Worker {
 
     async fn ready(&self) -> Result<(), String> {
         let began = Instant::now();
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_millis(350))
-            .build()
-            .map_err(|_| "无法创建测速控制客户端")?;
+        let client = crate::core::local_http_client()?;
         loop {
             let session = crate::core::controller_session(&self.state)
                 .map_err(|_| "独立测速内核已退出，请检查订阅节点配置和内核文件")?;
             if let Ok(response) = client
                 .get(session.url("/version"))
                 .bearer_auth(&session.secret)
+                .timeout(Duration::from_millis(350))
                 .send()
                 .await
             {
@@ -209,7 +210,7 @@ impl Worker {
             if began.elapsed() >= STARTUP_TIMEOUT {
                 return Err("独立测速内核启动超时，请检查内核文件".into());
             }
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
@@ -252,6 +253,7 @@ async fn one(
     let response = client
         .get(session.url(&path))
         .bearer_auth(&session.secret)
+        .timeout(NODE_TIMEOUT)
         .send()
         .await
         .map_err(|_| "连接测速控制器失败或超时，请刷新内核状态后重试")?;
@@ -269,7 +271,7 @@ async fn one(
         .get("delay")
         .and_then(|value| value.as_u64())
         .and_then(|delay| u32::try_from(delay).ok())
-        .map(Some)
+        .map(|delay| (delay > 0).then_some(delay))
         .ok_or_else(|| "测速控制器未返回有效延迟".into())
 }
 
@@ -278,13 +280,7 @@ async fn measure(
     mut nodes: Vec<ProxyNode>,
     test_url: &str,
 ) -> Result<Vec<ProxyNode>, String> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(1))
-        .timeout(NODE_TIMEOUT)
-        .build()
-        .map_err(|_| "无法创建延迟测试客户端")?;
+    let client = crate::core::local_http_client()?.clone();
     let mut pending = 0;
     let mut tasks = tokio::task::JoinSet::new();
     while pending < nodes.len() || !tasks.is_empty() {
@@ -317,6 +313,7 @@ pub async fn test(
     state: &AppState,
     group: &str,
 ) -> Result<Vec<ProxyNode>, String> {
+    let group = if group.trim().is_empty() { "节点选择" } else { group.trim() };
     let _operation = OPERATION
         .try_lock()
         .map_err(|_| "已有延迟测试正在进行，请稍后重试")?;
@@ -361,15 +358,16 @@ pub async fn test(
                     return Err("Android 上 Otter 节点需要先启动内核才能测速:请先点“启动内核”,再测试延迟".into());
                 }
             }
-            let (app, work, exe, settings) = (
+            let (app, work, exe, otter_exe, settings) = (
                 app.cloned(),
                 state.work.clone(),
                 crate::core::require_core(state)?,
+                crate::otter::exe_path(state),
                 settings.clone(),
             );
             Some(
                 tokio::task::spawn_blocking(move || {
-                    Worker::start(app, work, exe, settings, profile)
+                    Worker::start(app, work, exe, otter_exe, settings, profile)
                 })
                 .await
                 .map_err(|_| "独立测速内核准备任务中断")??,
@@ -397,6 +395,116 @@ pub async fn test(
                     crate::core::ensure_session(target, &probe_session)?;
                     Ok(nodes)
                 })
+        }
+        .await;
+        if let Some(worker) = worker.as_mut() {
+            worker.close()?;
+        }
+        result
+    };
+    tokio::select! {
+        biased;
+        _ = changed(state, revision, generation, session.as_ref()) => Err("配置或内核状态已变化，延迟测试已取消，请重新测试".into()),
+        result = operation => { check_snapshot(state, revision, generation, session.as_ref())?; result }
+    }
+}
+
+/// 单个节点延迟测试：内核运行时直连活动控制器，停机时启动独立临时测速进程。
+pub async fn test_one(
+    app: Option<&tauri::AppHandle>,
+    state: &AppState,
+    group: &str,
+    name: &str,
+) -> Result<Option<u32>, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("节点名称不能为空".into());
+    }
+    let (settings, profile, generation, session) = {
+        let _mutation = state.mutation.lock().unwrap();
+        let settings = state.settings();
+        let generation = state.generation.load(Ordering::SeqCst);
+        let has_child = state.runtime.lock().unwrap().child.is_some();
+        let session = if has_child {
+            Some(crate::core::controller_session(state)?)
+        } else {
+            None
+        };
+        let profile = state
+            .profiles
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|profile| profile.id == settings.active_profile)
+            .cloned();
+        (settings, profile, generation, session)
+    };
+    crate::storage::validate_settings(&settings)?;
+    let revision = settings.revision;
+    let _operation = if session.is_none() {
+        Some(
+            OPERATION
+                .try_lock()
+                .map_err(|_| "已有延迟测试正在进行，请稍后重试")?,
+        )
+    } else {
+        None
+    };
+    let operation = async {
+        let mut worker = if session.is_none() {
+            let mut profile = profile.ok_or("请先在订阅页导入并启用一份含节点的订阅")?;
+            let preview = crate::proxy::preview_nodes(&settings, &profile)?;
+            let matched = preview
+                .iter()
+                .find(|node| node.name == name)
+                .ok_or("未找到指定节点，请刷新节点列表后重试")?;
+            if !is_leaf(matched) {
+                return Err("该节点不支持延迟测试".into());
+            }
+            if cfg!(target_os = "android") && !profile.otter_links.is_empty() {
+                let (nodes, clash, otter_links) = crate::proxy::profile_inputs(&profile)?;
+                if crate::proxy::otter_link_for_proxy_name(&nodes, &clash, &otter_links, name)
+                    .is_some()
+                {
+                    return Err("Android 上 Otter 节点需要先启动内核才能测速:请先点“启动内核”,再测试延迟".into());
+                }
+                profile.otter_links.clear();
+            }
+            let (app, work, exe, otter_exe, settings) = (
+                app.cloned(),
+                state.work.clone(),
+                crate::core::require_core(state)?,
+                crate::otter::exe_path(state),
+                settings.clone(),
+            );
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    Worker::start(app, work, exe, otter_exe, settings, profile)
+                })
+                .await
+                .map_err(|_| "独立测速内核准备任务中断")??,
+            )
+        } else {
+            None
+        };
+        let target = worker.as_ref().map(|worker| &worker.state).unwrap_or(state);
+        let result = async {
+            if let Some(worker) = worker.as_ref() {
+                worker.ready().await?;
+            }
+            let probe_session = crate::core::controller_session(target)?;
+            let matched = crate::core::proxies(target)
+                .await?
+                .into_iter()
+                .find(|node| node.group == group && node.name == name)
+                .ok_or("该代理组中未找到指定节点，请刷新后重试")?;
+            if !is_leaf(&matched) {
+                return Err("该节点不支持延迟测试".into());
+            }
+            let client = crate::core::local_http_client()?.clone();
+            let delay = one(client, probe_session.clone(), matched.name, settings.test_url.clone()).await?;
+            crate::core::ensure_session(target, &probe_session)?;
+            Ok(delay)
         }
         .await;
         if let Some(worker) = worker.as_mut() {

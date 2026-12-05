@@ -1,6 +1,6 @@
 [package]
 name = "otto"
-version = "1.6.8" # Keep aligned with the Tauri and npm release versions.
+version = "1.7.0" # Keep aligned with the Tauri and npm release versions.
 description = "OTTO — mihomo 内核桌面客户端"
 authors = ["famintt"]
 edition = "2021"

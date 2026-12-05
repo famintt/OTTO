@@ -31,7 +31,7 @@ impl Default for Settings {
             ctl_port: 9090,
             mode: "rule".into(),
             sys_proxy: false,
-            tun: false,
+            tun: cfg!(target_os = "android"),
             allow_lan: false,
             ipv6: false,
             autostart: false,

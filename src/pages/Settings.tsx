@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { api, type OtterStatus, type Settings as S } from "../ipc";
 import { settingsDraft, validateSettings, type SettingsDraft } from "../settingsDraft";
 import { redactSensitiveUrls } from "../privacy";
-import { Card, Toggle } from "../components/ui";
+import { Card, Segmented, Toggle } from "../components/ui";
+import { applyThemeMode, getThemeMode, type ThemeMode } from "../theme";
+import { startVisibleInterval } from "../visibility";
 
 interface AppInfo { version: string; work_dir: string; core: string | null; core_version: string | null }
 
@@ -14,9 +16,13 @@ export default function Settings() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const pending = useRef(false);
+  const alive = useRef(true);
   const [info, setInfo] = useState<AppInfo | null>(null);
-  const [themed, setThemed] = useState(document.documentElement.dataset.theme === "dark");
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => getThemeMode());
   const [otter, setOtter] = useState<OtterStatus | null>(null);
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+  const isAndroid = /Android/i.test(ua);
+  const supportsAutostart = !(/Android|iPhone|iPad/i.test(ua) || (/Linux/i.test(ua) && !/Windows|Mac/i.test(ua)));
 
   const load = async () => {
     if (pending.current) return;
@@ -24,19 +30,30 @@ export default function Settings() {
     setLoading(true); setError(null); setNotice(null);
     try {
       const next = await api.settingsGet();
+      if (!alive.current) return;
       setSaved(next); setS(settingsDraft(next));
     } catch (e) {
-      setError("设置读取失败：" + redactSensitiveUrls(String(e)));
-    } finally { pending.current = false; setLoading(false); }
+      if (alive.current) setError("设置读取失败：" + redactSensitiveUrls(String(e)));
+    } finally {
+      pending.current = false;
+      if (alive.current) setLoading(false);
+    }
   };
-  useEffect(() => { void load(); }, []);
-  useEffect(() => { void api.appInfo().then(setInfo).catch(() => setInfo(null)); }, []);
+  useEffect(() => {
+    alive.current = true;
+    void load();
+    return () => { alive.current = false; pending.current = false; };
+  }, []);
+  useEffect(() => {
+    let mounted = true;
+    void api.appInfo().then((v) => { if (mounted) setInfo(v); }).catch(() => { if (mounted) setInfo(null); });
+    return () => { mounted = false; };
+  }, []);
   useEffect(() => {
     let alive = true;
     const tick = () => void api.otterStatus().then((v) => { if (alive) setOtter(v); }).catch(() => undefined);
-    tick();
-    const t = window.setInterval(tick, 2000);
-    return () => { alive = false; window.clearInterval(t); };
+    const stopPoll = startVisibleInterval(tick, 2000);
+    return () => { alive = false; stopPoll(); };
   }, []);
 
   const patch = (p: Partial<SettingsDraft>) => {
@@ -49,6 +66,8 @@ export default function Settings() {
     pending.current = true;
     setSaving(true); setError(null); setNotice(null);
     try {
+      // Android 开启 TUN 前必须先拿到 VpnService 授权，否则内核启动会被回滚
+      if (/Android/i.test(navigator.userAgent) && s?.tun && !saved?.tun) await api.vpnConsent();
       const next = await api.settingsSet(validateSettings(s));
       setSaved(next); setS(settingsDraft(next));
       setNotice("设置已保存");
@@ -60,10 +79,9 @@ export default function Settings() {
   const dirty = !!(s && saved && JSON.stringify(s) !== JSON.stringify(settingsDraft(saved)));
   const disabled = loading || saving;
 
-  const applyTheme = (dark: boolean) => {
-    setThemed(dark);
-    document.documentElement.dataset.theme = dark ? "dark" : "light";
-    localStorage.setItem("otto.theme", dark ? "dark" : "light");
+  const applyTheme = (mode: ThemeMode) => {
+    setThemeMode(mode);
+    applyThemeMode(mode);
   };
 
   if (!s) return <Card>
@@ -102,34 +120,51 @@ export default function Settings() {
       <Card>
         <div className="card-head"><span className="card-title">系统</span></div>
         <div className="list">
-          <div className="row"><div className="grow"><div className="name">开机自启</div><div className="meta">随 Windows 启动并最小化到托盘</div></div>
-            <Toggle label="开机自启" disabled={disabled} on={s.autostart} onChange={(v) => patch({ autostart: v })} /></div>
+          {supportsAutostart ? (
+            <div className="row"><div className="grow"><div className="name">开机自启</div><div className="meta">随系统启动并最小化到托盘</div></div>
+              <Toggle label="开机自启" disabled={disabled} on={s.autostart} onChange={(v) => patch({ autostart: v })} /></div>
+          ) : null}
           <div className="row"><div className="grow"><div className="name">TUN 虚拟网卡</div><div className="meta">桌面端需要管理员权限；Android 以首页 VPN 运行状态为准</div></div>
             <Toggle label="TUN 虚拟网卡" disabled={disabled} on={s.tun} onChange={(v) => patch({ tun: v })} /></div>
-          <div className="row"><div className="grow"><div className="name">深色主题</div><div className="meta">跟随界面即时切换</div></div>
-            <Toggle label="深色主题" on={themed} onChange={applyTheme} /></div>
+          <div className="row"><div className="grow"><div className="name">界面主题</div><div className="meta">支持跟随系统或手动切换浅色 / 深色</div></div>
+            <Segmented<ThemeMode>
+              value={themeMode}
+              onChange={applyTheme}
+              options={[
+                { value: "system", label: "跟随系统" },
+                { value: "light", label: "浅色" },
+                { value: "dark", label: "深色" },
+              ]}
+            /></div>
         </div>
       </Card>
 
       <Card>
-        <div className="card-head"><span className="card-title">Otter 协议</span>
-          <span className="tag">{otter?.running ? `运行中 · ${otter.count} 节点` : "未运行"}</span></div>
+        <div className="card-head">
+          <span className="card-title">Otter 协议</span>
+          <span className="tag otter">Otter</span>
+          <span className="grow" />
+          <span className={"tag" + (otter?.running ? "" : " muted")}>{otter?.running ? `运行中 · ${otter.count} 节点` : "未运行"}</span>
+        </div>
         <div className="list">
           <div className="row" style={{ alignItems: "flex-start" }}>
             <div className="grow">
               <div className="name">二级内核状态</div>
               <div className="meta">
-                订阅里夹带的 otter:// 链接会在导入时识别；启动内核时按当前配置启动 Otter。OTTO 不重写 otter 协议,
-                而是托管官方 otter-client.exe,把它的本地 SOCKS5 并入「Otter」出站,与其它协议共用分组与规则。
+                {isAndroid
+                  ? "订阅里夹带的 otter:// 链接会在导入时识别；启动内核时通过内置 Otter 原生库启动本地 SOCKS5 并入分组与规则。"
+                  : "订阅里夹带的 otter:// 链接会在导入时识别；启动内核时按当前配置启动 Otter。OTTO 不重写 otter 协议,而是托管官方 otter-client.exe,把它的本地 SOCKS5 并入「Otter」出站,与其它协议共用分组与规则。"}
               </div>
             </div>
           </div>
-          {(otter?.nodes ?? []).map((n) => (
-            <div className="row" key={n.name}>
+          {(otter?.nodes ?? []).map((n, index) => (
+            <div className="row" key={`${n.name}:${n.port}:${index}`}>
+              <span className="dot" style={{ background: "var(--ok)" }} />
               <div className="grow">
                 <div className="name">{n.name}</div>
                 <div className="meta">本地 SOCKS 127.0.0.1:{n.port} · 已运行 {n.uptime_secs}s</div>
               </div>
+              <span className="tag muted">:{n.port}</span>
             </div>
           ))}
           {!otter?.running ? (
@@ -142,10 +177,12 @@ export default function Settings() {
           ) : null}
           <div className="row">
             <div className="grow">
-              <div className="meta" style={{ wordBreak: "break-all" }}>{otter?.exe ?? "未找到 otter-client.exe"}</div>
+              <div className="meta" style={{ wordBreak: "break-all" }}>
+                {otter?.exe ?? (isAndroid ? "Android 内置 JNI (libotter_android.so)" : "未找到 otter-client.exe")}
+              </div>
             </div>
           </div>
-          {otter?.error ? <div className="row"><div className="grow"><div className="meta" style={{ color: "#c0392b", wordBreak: "break-all" }}>{otter.error}</div></div></div> : null}
+          {otter?.error ? <div className="row"><div className="grow"><div className="meta" style={{ color: "var(--err)", wordBreak: "break-all" }}>{redactSensitiveUrls(otter.error)}</div></div></div> : null}
         </div>
       </Card>
 
@@ -159,7 +196,7 @@ export default function Settings() {
             <div className="meta" style={{ wordBreak: "break-all" }}>{info?.work_dir || "—"}</div></div></div>
           <div className="row"><div className="grow"><div className="name">OTTO 版本</div>
             <div className="meta">Rust + Tauri 2 · 前端 React 18</div></div>
-            <span className="tag">v{info?.version ?? "1.6.6"}</span></div>
+            <span className="tag">v{info?.version ?? "1.7.0"}</span></div>
         </div>
       </Card>
 
@@ -170,7 +207,7 @@ export default function Settings() {
             <input className="input" style={{ width: 300 }} aria-label="延迟测试地址" disabled={disabled} value={s.test_url} onChange={(e) => patch({ test_url: e.target.value })} /></div>
           <div className="row"><div className="grow"><div className="name">日志等级</div><div className="meta">debug 会显著增加输出</div></div>
             <select className="input" style={{ width: 140 }} aria-label="日志等级" disabled={disabled} value={s.log_level} onChange={(e) => patch({ log_level: e.target.value })}>
-              {["error", "warning", "info", "debug"].map((l) => <option key={l} value={l}>{l}</option>)}
+              {["silent", "error", "warning", "info", "debug"].map((l) => <option key={l} value={l}>{l}</option>)}
             </select></div>
         </div>
       </Card>

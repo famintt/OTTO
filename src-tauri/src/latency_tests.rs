@@ -1043,3 +1043,43 @@ async fn real_mihomo_probe_concurrency_is_bounded_and_not_serial() {
     context.assert_main_unchanged();
     proxy.assert_local_requests(context.target.local_addr().unwrap().port());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_mihomo_single_node_delay_works_stopped_and_running() {
+    let _serial = SERIAL.lock().await;
+    let good = HttpProxy::start(Duration::from_millis(120), Reply::NoContent);
+    let bad = HttpProxy::start(Duration::from_millis(30), Reply::Disconnect);
+    let context = TestState::new(&[("单测成功节点", good.port), ("单测超时节点", bad.port)]);
+
+    // 停机模式：单测成功节点、失败节点、拒绝非叶子节点
+    assert!(super::test_one(None, &context.state, SELECT_GROUP, "").await.is_err());
+    assert!(super::test_one(None, &context.state, SELECT_GROUP, "DIRECT").await.is_err());
+    assert!(super::test_one(None, &context.state, SELECT_GROUP, AUTO_GROUP).await.is_err());
+    let ok_delay = super::test_one(None, &context.state, SELECT_GROUP, "单测成功节点")
+        .await
+        .unwrap();
+    assert!(ok_delay.is_some_and(|d| d > 0), "expected nonzero delay, got {ok_delay:?}");
+    let timeout_delay = super::test_one(None, &context.state, SELECT_GROUP, "单测超时节点")
+        .await
+        .unwrap();
+    assert_eq!(timeout_delay, None);
+    context.assert_work_unchanged();
+    context.assert_main_unchanged();
+
+    // 运行中模式：直连活动控制器，不拉起额外测速进程
+    let session = start_live_controller_fixture(&context).await;
+    let live_delay = super::test_one(None, &context.state, SELECT_GROUP, "单测成功节点")
+        .await
+        .unwrap();
+    assert!(live_delay.is_some_and(|d| d > 0), "expected live nonzero delay, got {live_delay:?}");
+    let live_timeout = super::test_one(None, &context.state, SELECT_GROUP, "单测超时节点")
+        .await
+        .unwrap();
+    assert_eq!(live_timeout, None);
+    assert!(super::test_one(None, &context.state, SELECT_GROUP, "DIRECT").await.is_err());
+    assert!(crate::core::controller_session(&context.state).unwrap() == session);
+    let mut child = context.state.runtime.lock().unwrap().child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    context.assert_work_unchanged();
+}

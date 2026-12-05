@@ -19,13 +19,13 @@ Add `--offline` when the dependencies and Rust target are already cached. OPS ed
 Requires JDK 17 and the Kotlin command-line tools (kotlinc and kotlin). The Java files in this directory are test-only implementations of the Android/native APIs; the application patcher copies Kotlin application sources, not these Java fixtures. The harness compiles the actual `OttoVpn.kt` and `OttoOtter.kt` against the fixtures and invokes them. Do not include `OttoVpnService.kt` or `otter/OtterProxy.kt` in this mock run.
 
 ```sh
-javac -d src-tauri/target/android-jvm-check scripts/android/Context.java scripts/android/Intent.java scripts/android/VpnService.java scripts/android/ParcelFileDescriptor.java scripts/android/OttoVpnService.java scripts/android/JSONObject.java scripts/android/OtterProxy.java
+javac -d src-tauri/target/android-jvm-check scripts/android/Activity.java scripts/android/Context.java scripts/android/Handler.java scripts/android/Intent.java scripts/android/Log.java scripts/android/Looper.java scripts/android/VpnService.java scripts/android/ParcelFileDescriptor.java scripts/android/OttoVpnService.java scripts/android/JSONObject.java scripts/android/OtterProxy.java
 kotlinc scripts/android/OttoVpn.kt scripts/android/OttoOtter.kt -jvm-target 1.8 -classpath src-tauri/target/android-jvm-check -d src-tauri/target/android-jvm-check
 javac -classpath src-tauri/target/android-jvm-check -d src-tauri/target/android-jvm-check scripts/android/AndroidContracts.java
 kotlin -classpath src-tauri/target/android-jvm-check AndroidContracts
 ```
 
-The expected result is `Android Kotlin lifecycle contracts passed: 39 assertions (mock Android/native only)`. The test takes about 12 seconds because it exercises the production timeout. It checks ownership of the requested port, rejection of a second start, cleanup after invalid ports, preservation of ownership when native stop fails, idempotent fd close, revoke, stale generation callbacks, cancellation, service failure, timeout and VPN permission paths. A descriptor in the fixture is a logical token: it never closes a process/OS descriptor.
+The expected result is `Android Kotlin lifecycle contracts passed: 55 assertions (mock Android/native only)`. The test takes about 12 seconds because it exercises the production timeout. It checks ownership of the requested port, rejection of a second start, cleanup after invalid ports, preservation of ownership when native stop fails, idempotent fd close, revoke, stale generation callbacks, cancellation, service failure, timeout and VPN permission paths. A descriptor in the fixture is a logical token: it never closes a process/OS descriptor.
 
 ## Android API compilation and JNI descriptors
 
